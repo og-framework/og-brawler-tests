@@ -196,7 +196,7 @@ using Detection = brawlerHitDetection::System<OrderSwapPhysics, OrderSwapQuery>;
 
 // The production systems phases for these two systems: the SAME executor type the manager
 // instantiates, with detection handed THIS rig's fakes through the piecewise constructor, exactly
-// as OGBrawlerSimulationManager hands it the Chaos adapters. Firing order is template order.
+// as BrawlerSessionGameUImpl::emplaceSystems hands it the session's Jolt adapters. Firing order is template order.
 struct FOrderSwapRig
 {
     using Exec = SimulationSystemsExecutor<SimulatableList<SimulatableBrawler>,

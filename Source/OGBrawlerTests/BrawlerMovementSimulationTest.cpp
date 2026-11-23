@@ -2792,7 +2792,8 @@ TEST_CASE("BrawlerMovement.DeterministicReplay", "[BrawlerMovement]")
 // THE MECHANISM IS IN STEP 2, NOT IN STEP 6' AND NOT IN THE SERVO. The attachment probe
 // used to be a capsule the SAME SIZE as the body at the body's OWN pose. A body pressed
 // against a wall therefore made the PROBE overlap that wall, and
-// `ChaosSpatialQueryAdapter::sweep` sets `bFindInitialOverlaps = true` and then takes the
+// the Chaos spatial query adapter's `sweep` (removed by og-session-runtime task 4) set
+// `bFindInitialOverlaps = true` and then took the
 // MINIMUM-`Time` blocking hit -- so the wall arrived at `Time == 0` and BEAT the floor. Its
 // normal is horizontal, `walkable` was false, and the character read `Airborne` with
 // `clearance == 0` while standing on the floor.
@@ -2826,23 +2827,26 @@ namespace movementTests
 // reading. `CapsuleGeometry` carries no comment of its own, so it is fixed by its two
 // consumers, both of which hand the field straight to an engine API whose convention Epic
 // documents:
-//   * the PROBE path: `ChaosSpatialQueryAdapter::registerVolume` calls
+//   * the PROBE path: the Chaos spatial query adapter's `registerVolume` (removed by
+//     og-session-runtime task 4) called
 //     `FCollisionShape::MakeCapsule(geo.radius, geo.halfHeight)`, and UE 5.6's
 //     `CollisionShape.h` says of it: "Note: This is the full half-height (needs to include
 //     the sphere radius)".
-//   * the BODY path: `ChaosPhysicsFactory` calls `UCapsuleComponent::InitCapsuleSize(radius,
-//     halfHeight)` and, on the adopt path, `checkf`s the descriptor against
+//   * the BODY path: the Chaos physics factory (removed by og-session-runtime task 4) called
+//     `UCapsuleComponent::InitCapsuleSize(radius, halfHeight)` and, on the adopt path,
+//     `checkf`-ed the descriptor against
 //     `GetUnscaledCapsuleHalfHeight()`. UE 5.6's `CapsuleComponent.h` documents that field as
 //     "Half-height, from center of capsule to the end of top or bottom hemisphere."
 // Both APIs agree, which matters: they are different engine types and either could have
 // differed. So the shipped `{0.42, 0.96}` capsule's bottom tip is 0.96 below its centre.
 //
 // THE SELECTION RULE IS A TRANSCRIPTION, NOT A HYPOTHESIS. It is copied from
-// `Plugins/OGSimulation/Source/OGSimulationUnreal/ChaosSpatialQueryAdapter.cpp::sweep`:
-//     :543-544  `localParams.bFindInitialOverlaps = true;`
-//     :562-563  "An initial overlap comes back with Time == 0, so it naturally wins."
-//     :564-571  the minimum-`Time`-over-blocking-hits loop
-//     :503      `worldMat = transform * vol.offsetTransform`  -- the probe's own offset
+// the Chaos spatial query adapter's `sweep` in OGSimulationUnreal (removed by og-session-runtime
+// task 4; lines as at OGSimulation d83fdea, root ecb4eb7's pin):
+//     :556-557  `localParams.bFindInitialOverlaps = true;`
+//     :575-576  "An initial overlap comes back with Time == 0, so it naturally wins."
+//     :577-584  the minimum-`Time`-over-blocking-hits loop
+//     :516      `worldMat = transform * vol.offsetTransform`  -- the probe's own offset
 // A mock that decided the winner by its own rule would make every case below circular.
 // ---------------------------------------------------------------------------
 struct WorldSweepQueryAdapter

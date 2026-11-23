@@ -66,7 +66,7 @@ using FTestExecutor = SimulationIntegrationExecutor<
 static_assert(SimulationIntegrationExecutorConcept<FTestExecutor>,
     "SimulationIntegrationExecutor must satisfy SimulationIntegrationExecutorConcept");
 
-// NOTE (T12): the T4 editStorage() / getStaticData() bridge accessors were
+// NOTE (T12): the T4 storage and getStaticData() bridge accessors were
 // deleted — storage + static data are now externally owned (constructed by the
 // caller and passed to the executor ctor by reference), so the executor no
 // longer exposes them. The T4 return-type static_asserts and the
