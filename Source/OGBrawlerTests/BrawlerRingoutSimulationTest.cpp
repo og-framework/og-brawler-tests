@@ -1089,13 +1089,13 @@ TEST_CASE("Ringout.SpawnPoints.ReadingTheLevelCostsTheCompositeNothing", "[Brawl
 //      uses — which is the whole mechanism of the hazard.
 //
 // ⚠ WHAT IT DOES NOT REACH, STATED PLAINLY. This is an LLT; `SimulationManager`,
-// `StateCorrectionCache`, `SimulationReconciliation` and the Chaos rewind are UE-module or
+// `StateCorrectionCache`, `SimulationReconciliation` and the world rewind are UE-module or
 // og-simulation machinery this target either cannot instantiate or would have to mock into
 // meaninglessness. What is modelled by hand is the SEQUENCING those provide — adopt at the
 // anchor, `firstResimStep`, replay forward — transcribed from the production functions named
 // above. So these cases prove that ring-out state SURVIVES the correction round trip and
 // REPLAYS deterministically; they do NOT prove that the manager schedules the resim, picks the
-// anchor, or rewinds the Chaos body correctly. Those belong to task 8's PIE run.
+// anchor, or rewinds the physics body correctly. Those belong to task 8's PIE run.
 //
 // ⚠ AND THE ENGINE STEP IS THE RIG'S, NOT THE SIM'S. Nothing in `SimulatableBrawler` advances
 // the body — the generic `captureBodyStatesAll` pass does, from whatever the solver produced.

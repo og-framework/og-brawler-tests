@@ -27,8 +27,9 @@
 //     writes it and returns it on read. Every other body reads the identity (the weapon never
 //     rotates, so its segment stays Damaging -- the sibling radial rigs' fixture choice).
 //   * `OrderSwapQuery` tracks the target guard SHAPE's enable bit as the guard sub-sim toggles
-//     it, and its overlap reports a guard hit only while that bit is set -- the Chaos query
-//     adapter's `SetQueryEnabled` behaviour, reduced to one bit.
+//     it, and its overlap reports a guard hit only while that bit is set -- the former Chaos
+//     query adapter's `SetQueryEnabled` behaviour (removed by og-session-runtime task 4), reduced
+//     to one bit.
 // ⚠ Contact is SCHEDULED (`weaponOverlapsTarget`), as in every radial rig here: the weapon
 // never rotates, so the tick the blade reaches the target is a fixture choice, placed on the
 // target's first Idle tick -- which is MEASURED by a dry run, never authored.

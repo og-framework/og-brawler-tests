@@ -185,7 +185,7 @@ TEST_CASE("DAttack.SimulationReconciliation.DeepAnchorsAreSkippedAndCountedNotCl
     // SKIPPED AND COUNTED: the fold returns "no resim" and the exclusion is
     // reported, rather than the anchor being clamped up to `frontier - 12` (which
     // would restore an uncorrected mid-window slot and replay the identical
-    // prediction — a no-op costing a full Chaos rewind).
+    // prediction — a no-op costing a full world rewind).
     deepSkips = 0u;
     REQUIRE(reconciliation.checkDivergenceAll(12u, &deepSkips) == 0u);
     REQUIRE(deepSkips == 1u);
@@ -379,7 +379,7 @@ TEST_CASE("DAttack.SimulationReconciliation.SurvivingAnchorsFeedTheGateProbe",
 // classifier are swept on bare caches in `ResimGateSemanticsTest.cpp` /
 // `ResimGatePolicyTest.cpp`. What is only observable from THIS suite is the thing
 // that produces the defect's subtlest population: `checkDivergenceAll` folds the
-// per-character anchors with `std::min` because a Chaos rewind is global, so
+// per-character anchors with `std::min` because a rewind is global (one world restore tick), so
 // `postResimulationAll` replays a NEWER-anchored character forward THROUGH its own
 // corrected slots. That fold needs a `SimulationObjectStorage` with two real
 // simulatables, and this is the suite that has one.

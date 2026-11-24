@@ -835,8 +835,8 @@ TEST_CASE("HitDetection.Behaviour.MidSwingBrawlerStillDetectsBehindTheGate",
 // 3. G-04: the detector samples the authored angular velocity at attackTimer - dt, after the
 // radial's `attackTimer += dt`; collisionCheck sampled it at the pre-advance timer. Only the
 // SIGN is consumed (swingTangentAt: `authoredAngularVelocity < 0.f`). Survey: every tick of every
-// shipped sequence, float accumulation exactly as integrate does it, at the shipped Chaos step
-// (DefaultEngine.ini AsyncFixedTimeStepSize=0.016667) and three neighbours.
+// shipped sequence, float accumulation exactly as integrate does it, at the shipped step
+// (DefaultEngine.ini AsyncFixedTimeStepSize=0.016667, the session's step length) and three neighbours.
 // ---------------------------------------------------------------------------
 TEST_CASE("HitDetection.Behaviour.SwingTimerRecoveryKeepsTheAngularVelocitySign",
           "[SimulatableBrawler][HitDetection]")
