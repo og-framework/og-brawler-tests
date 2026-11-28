@@ -92,11 +92,12 @@ struct MockStateSyncBuffer
 // [og-netcode-v2-input-relay T5] MockRelayedInputRing — the wire payload.
 //
 // A std::vector-backed byte buffer exposing the codec's BUFFER CONCEPT, i.e. the
-// same four methods FRelayedInputRing exposes over its TArray<uint8>. Tests
-// therefore drive the REAL RelayedInputRingCodec and the REAL
-// populateRemoteInputCache against it; only the UE replication half (NetSerialize
-// + OnRep) is stood in for, and OnRep is stood in for by calling the bound
-// callback directly, which is literally all OnRep_RelayedInputRing does.
+// same four methods og-sim's RelayRingBuffer (Network/SimPayloadBuffers.h) exposes over
+// its fixed array. Tests therefore drive the REAL RelayedInputRingCodec and the REAL
+// populateRemoteInputCache against it; only the transport half is stood in for, by
+// calling the bound callback directly, which is all SimNetChannel::storeRing does once
+// the bytes are assigned. (Was the UE replication half, NetSerialize + OnRep_RelayedInputRing,
+// deleted by og-input-latency task P5-9.)
 // ---------------------------------------------------------------------------
 
 struct MockRelayedInputRing
@@ -135,7 +136,7 @@ struct MockPredictionOwner
     // channel. [og-syncedInput-rework task 9] So is the client->server input buffer.
 
     // [T5] The relay ring + its arrival hook. `replicateRelayRing()` stands in for
-    // OnRep_RelayedInputRing, which does exactly this and nothing else.
+    // SimNetChannel::storeRing's callback call (OnRep_RelayedInputRing's until og-input-latency task P5-9).
     MockRelayedInputRing relayedInputRing;
     std::function<void(const MockRelayedInputRing&)> onRelayedInputReceived;
 
@@ -162,9 +163,9 @@ struct MockPredictionOwner
     void clearOnCorrectionStateReceivedCallback()
     { onCorrectionStateReceived = nullptr; }
 
-    // Stage 1 (Task 9): redundancy-bundle send path. The real owner builds an
-    // FInputRedundancyBundle from the queue and fires an unreliable RPC; the mock
-    // does not build a bundle (the wire type is UE-side and not under test here)
+    // Stage 1 (Task 9): redundancy-bundle send path. The real owner (SimNetChannel)
+    // builds an InputBundleBuffer from the queue and hands it to its transport; the mock
+    // does not build a bundle (the bundle bytes are SimNetChannelBrawlerTest.cpp's subject)
     // but it DOES record what the queue offered it.
     //
     // [T9 part 3] That recording is what makes the "the wire carries the
@@ -321,14 +322,16 @@ TEST_CASE("DAttack.SimulationNetSync.CacheSlotAdvances", "[DAttack][SimulationNe
 // WHAT THEY PIN. The provider branch now produces TWO different values from one
 // capture, and the split is the entire task:
 //   * the integrator + correction cache get the capture from `tick - delay`;
-//   * the outbound RPC queue gets the ORIGINAL capture at the CURRENT tick.
+//   * the outbound input queue (PendingInputQueue, which the input bundle is built
+//     from) gets the ORIGINAL capture at the CURRENT tick.
 // If the outbound half ever started carrying the delayed value, the server would
 // apply its own ServerInputDelayQueue delay ON TOP and the two ends would diverge
 // by exactly `delay` ticks — a silent, permanent mispredict that no existing test
 // would have caught. `OutboundQueueCarriesUndelayedCapture` is that guard.
 //
 // WHAT THEY DO NOT COVER. The game-thread -> physics-thread publication of the
-// delay (OnRep_ConnectionTier -> the std::atomic) is UE-side and unlinkable here;
+// delay (UESimulationSession::onConnectionTierReceived -> the std::atomic; OnRep_ConnectionTier
+// until og-input-latency task P5-9) is UE-side and unlinkable here;
 // these cases set the delay directly. As with the server-side integration suite,
 // a green run here fixes the OFFSET, not the thread timing.
 // ===========================================================================
@@ -515,7 +518,7 @@ TEST_CASE("DAttack.SimulationNetSync.ClientDelayChangeShiftsTheOffset",
         REQUIRE(integratedTagAt(tick) == Catch::Approx(static_cast<float>(tick)));
     }
 
-    // Tier escalates (this is what OnRep_ConnectionTier publishes). The very next
+    // Tier escalates (what UESimulationSession::onConnectionTierReceived publishes). The very next
     // tick must already read from the delayed slot — the captures for the
     // intervening ticks are resident, so no neutral window is re-entered.
     inputResolution.setClientEffectiveInputDelayTicks(4);
@@ -880,8 +883,8 @@ TEST_CASE("DAttack.SimulationNetSync.RelayRingArrivalReachesTheStore",
     REQUIRE(store != nullptr);
     REQUIRE_FALSE(store->findLatest().valid);
 
-    // The server writes the ring; replication delivers it (OnRep_RelayedInputRing
-    // does exactly what replicateRelayRing does here and nothing else).
+    // The server writes the ring; og-sim-net delivers it (SimNetChannel::storeRing
+    // calls the bound callback, as replicateRelayRing does here).
     relayWrite(remote.relayedInputRing, 70u, 4u, 70.f);
     remote.replicateRelayRing();
 
@@ -907,8 +910,8 @@ TEST_CASE("DAttack.SimulationNetSync.RelayRingArrivalReachesTheStore",
 TEST_CASE("DAttack.SimulationNetSync.RemoteInputCachePopulatesAtBindWithoutALatch",
           "[DAttack][SimulationNetSync][InputRelay]")
 {
-    // THE BIND-ORDER HOLE: the ring replicated (and its OnRep fired into a null
-    // callback) BEFORE registration ran, and then the sender went quiet. Without
+    // THE BIND-ORDER HOLE: the ring arrived (and its store found no callback)
+    // BEFORE registration ran, and then the sender went quiet. Without
     // the bind-time populate the store would stay empty indefinitely.
     //
     // And note what is NOT needed to close it: no latch, no replay flag. Tier and
@@ -925,8 +928,9 @@ TEST_CASE("DAttack.SimulationNetSync.RemoteInputCachePopulatesAtBindWithoutALatc
     SimulationNetSync<SimulatableBrawler> netSync(storage, reconciliation, inputResolution);
     MockPredictionOwner remote;
 
-    // Arrival BEFORE registration: the callback is still null, so this OnRep is a
-    // no-op — exactly the production sequence.
+    // Arrival BEFORE registration: the callback is still null, so this arrival is a
+    // no-op — exactly the production sequence (SimNetChannel::storeRing calls no
+    // unset callback).
     relayWrite(remote.relayedInputRing, 80u, 6u, 80.f);
     remote.replicateRelayRing();
     REQUIRE(remote.onRelayedInputReceived == nullptr);
@@ -1077,7 +1081,7 @@ TEST_CASE("DAttack.SimulationNetSync.RelayRingVersionMismatchIsDroppedWholesale"
     // T5 is the FIRST reader of the ring's version byte. On a layout change an old
     // peer would otherwise read arbitrary bytes as capture ticks and insert them as
     // STORE KEYS — silent corruption with no crash. Driven here through the real
-    // OnRep path so the fence is proven where it actually runs.
+    // relay arrival callback so the fence is proven where it actually runs.
     SimulationObjectStorage<SimulatableBrawler> storage;
     storage.add<SimulatableBrawler>(58u, makeNetSyncTestCharacter());
 
@@ -1523,7 +1527,8 @@ TEST_CASE("DAttack.SimulationNetSync.ProviderSeesHistoryStrictlyBeforeTheCurrent
 //
 // EVERY CASE BELOW DRIVES THE REAL PATH end to end: the real collectInputAll +
 // allocateFrontierSlotsAll (item 94; was prepareSimulationStep alone through
-// item 93) to create the cache slots, the real OnRep-bound correction callback and
+// item 93) to create the cache slots, the real correction callback
+// registerPredictionOwner binds and
 // injectCorrectionState to land the refs, the real RelayedInputRingCodec +
 // populateRemoteInputCache to fill the stores, and the real
 // collectResimInputAll to resolve. Nothing here mirrors production logic except
@@ -1582,7 +1587,7 @@ namespace
     }
 
     // An authoritative correction for `tick` carrying `ref`, delivered through the
-    // real OnRep-bound callback into the real injectCorrectionState.
+    // real correction callback into the real injectCorrectionState.
     void landCorrection(MockPredictionOwner& owner, unsigned int tick, uint32 ref)
     {
         REQUIRE(owner.onCorrectionStateReceived != nullptr);
@@ -2024,7 +2029,7 @@ TEST_CASE("DAttack.SimulationNetSync.ResimRemoteStillResolvesAfterAHardResyncWip
 //   sentinel rows       ResimSentinelResolvesGameZeroOnBothRows
 //                       ResimSentinelMatchesWhatTheAuthorityIntegrated  (AM-2 —
 //                       drives a REAL server underrun through the REAL
-//                       sendCorrectionAll into the REAL OnRep, and is untouched
+//                       sendCorrectionAll into the REAL correction callback, and is untouched
 //                       because it rides the STATE channel and its sentinel ref)
 //   miss / self-heal    ResimLocalRefMissResolvesTheInjectedNeutral
 //                       ResimRemoteRefMissFallsBackToLastKnownWithoutCorrupting-
@@ -2042,8 +2047,8 @@ TEST_CASE("DAttack.SimulationNetSync.ResimRemoteStillResolvesAfterAHardResyncWip
 // AM-2 — THE T17 INTERLOCK, END TO END THROUGH THE REAL AUTHORITY PATH.
 //
 // Not a client-side unit assertion about a constant: this drives a real server
-// underrun, replicates the sentinel ref through the real sendCorrectionAll into
-// the real OnRep callback, and asserts the client's resolution equals the value
+// underrun, carries the sentinel ref through the real sendCorrectionAll into
+// the real correction callback, and asserts the client's resolution equals the value
 // the SERVER ACTUALLY INTEGRATED. If T17's authority-side substitution is ever
 // reverted or drifts away from what this row resolves, this case fails — which is
 // the whole reason it survives T17 rather than being retired with it.
@@ -2105,7 +2110,7 @@ TEST_CASE("DAttack.SimulationNetSync.ResimSentinelMatchesWhatTheAuthorityIntegra
     REQUIRE(authorityOwner.stateBuf.lastAppliedCaptureTick == kNoInputCaptureTick);
 
     // 3) ...and lands on the client. The buffer the SERVER wrote is handed to the
-    //    client's OnRep callback verbatim — no value is retyped across the wire.
+    //    client's correction callback verbatim — no value is retyped across the wire.
     REQUIRE(predictionOwner.onCorrectionStateReceived != nullptr);
     predictionOwner.onCorrectionStateReceived(authorityOwner.stateBuf);
     REQUIRE(reconciliation.getAppliedCaptureTickRef<SimulatableBrawler>(80u, kTick).kind

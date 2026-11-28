@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 #if WITH_LOW_LEVEL_TESTS
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 // [ringout task 7] The resim rig at the bottom of this file needs a byte buffer it can poison
@@ -24,6 +25,7 @@
 #include "OGBrawler/SimulatableBrawler.h"
 #include "OGBrawler/SimulatableBrawlerTypes.h"
 #include "OGSimulation/CorrectionStateBufferCodec.h"
+#include "OGSimulation/Network/SimPayloadBuffers.h"
 #include "OGSimulation/PhysicsBodyAdapter.h"
 #include "OGSimulation/PhysicsBodyState.h"
 #include "OGSimulation/QueryGeometry.h"
@@ -436,7 +438,7 @@ TEST_CASE("Ringout.APendingTeleportSuppressesDeathDetection", "[BrawlerRingout]"
 TEST_CASE("Ringout.SpawnSlots.TwoRemoteClientsDoNotBothGetZero", "[BrawlerRingout]")
 {
     // ⛔ THIS IS THE CASE THE OBVIOUS ANSWER GETS WRONG, so it states the wrong answer first.
-    // `UEConnectionHandle::GetPlayerSlotForActor` is PER-WIRE: it returns which LOCAL PLAYER
+    // `GetPlayerSlotForActor` (UE-sim UESimNetHost.h since og-input-latency task P5-9) is PER-WIRE: it returns which LOCAL PLAYER
     // on ONE connection owns the actor — 0 for the primary pawn, 1..N only for couch-co-op
     // siblings on the SAME machine. Two players on two different machines are each the
     // primary pawn on their own wire, so it answers 0 for BOTH of them. Indexing the authored
@@ -1087,13 +1089,13 @@ TEST_CASE("Ringout.SpawnPoints.ReadingTheLevelCostsTheCompositeNothing", "[Brawl
 //      uses — which is the whole mechanism of the hazard.
 //
 // ⚠ WHAT IT DOES NOT REACH, STATED PLAINLY. This is an LLT; `SimulationManager`,
-// `StateCorrectionCache`, `SimulationReconciliation` and the Chaos rewind are UE-module or
+// `StateCorrectionCache`, `SimulationReconciliation` and the world rewind are UE-module or
 // og-simulation machinery this target either cannot instantiate or would have to mock into
 // meaninglessness. What is modelled by hand is the SEQUENCING those provide — adopt at the
 // anchor, `firstResimStep`, replay forward — transcribed from the production functions named
 // above. So these cases prove that ring-out state SURVIVES the correction round trip and
 // REPLAYS deterministically; they do NOT prove that the manager schedules the resim, picks the
-// anchor, or rewinds the Chaos body correctly. Those belong to task 8's PIE run.
+// anchor, or rewinds the physics body correctly. Those belong to task 8's PIE run.
 //
 // ⚠ AND THE ENGINE STEP IS THE RIG'S, NOT THE SIM'S. Nothing in `SimulatableBrawler` advances
 // the body — the generic `captureBodyStatesAll` pass does, from whatever the solver produced.
@@ -1138,11 +1140,12 @@ static_assert(SpatialQueryAdapter<FRingoutMockQuery>,
 
 constexpr float kDt = 1.f / 60.f;
 
-// `FSimulationStateSyncBuffer::kBufferBytes`. Restated rather than included — the UE-side buffer
-// is not reachable from this target — and the composite's FIT inside it is fenced separately, in
-// `SimulatableBrawlerTest.cpp`. Nothing here depends on the capacity being tight; it only has to
-// be large enough that the codec's writes land inside the vector.
-constexpr std::uint32_t kStateSyncBufferBytes = 384u;
+// `CorrectionStateBuffer::kBufferBytes` (og-sim), read rather than restated (og-input-latency task
+// P5-26; a hand-copied 384u until then, from the UE-side buffer this target could not reach, Was
+// FSimulationStateSyncBuffer, deleted by og-input-latency task P5-9); the composite's FIT inside it is
+// fenced separately, in `SimulatableBrawlerTest.cpp`. Nothing here depends on the capacity being
+// tight; it only has to be large enough that the codec's writes land inside the vector.
+constexpr std::uint32_t kStateSyncBufferBytes = CorrectionStateBuffer::kBufferBytes;
 
 // The spawn slot every case seats its character in. Neither 0 nor the last entry, so an
 // off-by-one in either direction changes the authored point the respawn lands on.
@@ -1153,7 +1156,7 @@ constexpr std::uint32_t kSpawnSlot = 2u;
 // inside a short replay window and the respawn (`respawnDelayTicks` later) inside a long one.
 constexpr float kStartMarginAbovePlane = 1.f;
 
-// Byte-addressable stand-in for `FSimulationStateSyncBuffer` — the shape
+// Byte-addressable stand-in for `CorrectionStateBuffer` — the shape
 // `correctionStateBuffer`'s `Buffer` concept asks for.
 struct FCorrectionProbeBuffer
 {
@@ -1179,13 +1182,11 @@ struct FCorrectionProbeBuffer
 // [ringout task 7] `SimulationComparisonGlm.h` declares epsilon overloads of `isSimilarToField`
 // for `glm::vec3` / `vec2` / `quat`, but `fieldwiseIsSimilarTo` calls that name DEPENDENTLY from
 // inside `SimulationSerialization.h`, and under `/permissive-` (which this target compiles with)
-// neither ordinary lookup at the definition point nor ADL — the overloads sit in the GLOBAL
-// namespace while the arguments live in `glm` — can reach them. MEASURED on this target: a 1e-5
-// difference in one `glm::vec3` component, well inside `kDefaultSimilarityEpsilon` = 1e-4, makes
-// `fieldwiseIsSimilarTo` return FALSE, while a direct non-dependent call to `isSimilarToField`
-// on the same pair returns TRUE. So `isSimilarTo` is currently an EXACT float comparison for
-// every vector field. Reported to the lead, NOT fixed here (og-simulation, another submodule,
-// and far outside a ring-out test task).
+// neither ordinary lookup at the definition point nor ADL could reach them while they sat in the
+// GLOBAL namespace. MEASURED then on this target: a 1e-5 difference in one `glm::vec3` component,
+// well inside `kDefaultSimilarityEpsilon` = 1e-4, made `fieldwiseIsSimilarTo` return FALSE. Since
+// og-input-latency task 2e the overloads are in `namespace glm`, ADL finds them, and a vector field
+// compares with the epsilon. The byte comparison below does not depend on either.
 //
 // POISON, NOT ZERO. A field the codec never writes would otherwise read back as a legitimate
 // zero, and the round trip would pass on a hole.
@@ -1779,6 +1780,158 @@ TEST_CASE("Ringout.Resim.TheResimTestsCostTheCompositeNothing", "[BrawlerRingout
     // would not say this — it fails to compile for an unspecialized type, and would be
     // indistinguishable from a real declared 0 B anyway (task 2, finding 7).
     STATIC_REQUIRE_FALSE(Serializable<ringout::DerivedState>);
+}
+
+// ============================================================================================
+// [og-input-latency task 2d, 2026-11-11] START REJECTION AND THE RESPAWN SLOT CHOICE.
+//
+// The seed drops a player start at or below the kill plane plus kSpawnPointKillPlaneMargin, and a
+// respawn whose slot is occupied moves to the lowest free one. Rationale: §5e and §11d of
+// BrawlerRingoutSimulation-rationale.md.
+// ============================================================================================
+
+namespace spawnrejection
+{
+
+using spawnpoints::Placements;
+
+inline glm::vec3 atHeight(float forward, float height)
+{
+    return simFrame::withHeight(glm::vec3(forward, 0.f, forward * 0.5f), height);
+}
+
+inline float rejectionHeight() { return ringout::StaticData{}.killPlaneHeight + ringout::kSpawnPointKillPlaneMargin; }
+
+} // namespace spawnrejection
+
+TEST_CASE("Ringout.SpawnPoints.AStartAtOrBelowTheKillPlanePlusTheMarginIsRejected", "[BrawlerRingout]")
+{
+    using namespace spawnpoints;
+    using namespace spawnrejection;
+
+    const float killPlaneHeight = ringout::StaticData{}.killPlaneHeight;
+    REQUIRE(rejectionHeight() == -4.f);
+
+    // The two heights task 2c measured on ThirdPersonMap, a start exactly at the rejection height,
+    // and one a single float step above it.
+    const ringout::LevelSpawnPoint below55{ "Below55", atHeight(1.f, -55.66f) };
+    const ringout::LevelSpawnPoint below141{ "Below141", atHeight(2.f, -141.03f) };
+    const ringout::LevelSpawnPoint atMargin{ "AtMargin", atHeight(3.f, rejectionHeight()) };
+    const ringout::LevelSpawnPoint justAbove{
+        "JustAbove", atHeight(4.f, std::nextafter(rejectionHeight(), 0.f)) };
+
+    const Placements level{ chas(), below141, alpha(), atMargin, justAbove, below55, bravo() };
+    const ringout::LevelSpawnSeed seed = ringout::seedFromLevelPlacements(level, authored(), killPlaneHeight);
+
+    REQUIRE(seed.rejected.size() == 3u);
+    REQUIRE(seed.rejected[0].name == "AtMargin");
+    REQUIRE(seed.rejected[1].name == "Below141");
+    REQUIRE(seed.rejected[2].name == "Below55");
+
+    REQUIRE(seed.levelSlotCount == 4u);
+    REQUIRE(seed.spawnPoints[0] == alpha().position);
+    REQUIRE(seed.spawnPoints[1] == bravo().position);
+    REQUIRE(seed.spawnPoints[2] == chas().position);
+    REQUIRE(seed.spawnPoints[3] == justAbove.position);
+    for (uint32_t slot = 4u; slot < ringout::kMaxSpawnPoints; ++slot)
+        REQUIRE(seed.spawnPoints[slot] == authored()[slot]);
+
+    for (const glm::vec3& point : seed.spawnPoints)
+        REQUIRE(simFrame::height(point) > rejectionHeight());
+
+    // The control: the merge alone, without the filter, does seed the below-plane starts.
+    const auto unfiltered = ringout::spawnPointsFromLevelPlacements(level, authored());
+    bool unfilteredHasABelowPlaneSlot = false;
+    for (const glm::vec3& point : unfiltered)
+        unfilteredHasABelowPlaneSlot = unfilteredHasABelowPlaneSlot || simFrame::height(point) < killPlaneHeight;
+    REQUIRE(unfilteredHasABelowPlaneSlot);
+}
+
+TEST_CASE("Ringout.SpawnPoints.WithEveryStartAboveThePlaneTheSeedIsTodaysMerge", "[BrawlerRingout]")
+{
+    using namespace spawnpoints;
+
+    for (const glm::vec3& point : authored())
+        REQUIRE(ringout::spawnPointClearsKillPlane(point, ringout::StaticData{}.killPlaneHeight));
+
+    const Placements all = tenInNameOrder();
+    for (size_t count = 0u; count <= all.size(); ++count)
+    {
+        INFO("player starts present: " << count);
+        const Placements present(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(count));
+        const ringout::LevelSpawnSeed seed =
+            ringout::seedFromLevelPlacements(present, authored(), ringout::StaticData{}.killPlaneHeight);
+        REQUIRE(seed.rejected.empty());
+        REQUIRE(seed.levelSlotCount == std::min<uint32_t>(static_cast<uint32_t>(count), ringout::kMaxSpawnPoints));
+        REQUIRE(seed.spawnPoints == ringout::spawnPointsFromLevelPlacements(present, authored()));
+    }
+}
+
+TEST_CASE("Ringout.RespawnSlot.AllButOneSlotOccupiedPicksTheFreeOne", "[BrawlerRingout]")
+{
+    const auto table = spawnpoints::authored();
+
+    for (uint32_t freeSlot = 0u; freeSlot < ringout::kMaxSpawnPoints; ++freeSlot)
+    {
+        std::vector<glm::vec3> occupants;
+        for (uint32_t slot = 0u; slot < ringout::kMaxSpawnPoints; ++slot)
+        {
+            if (slot != freeSlot)
+                occupants.push_back(table[slot] + simFrame::withHeight(glm::vec3(0.f), -0.45f));
+        }
+
+        for (uint32_t current = 0u; current < ringout::kMaxSpawnPoints; ++current)
+        {
+            INFO("free slot " << freeSlot << ", current slot " << current);
+            REQUIRE(ringout::chooseRespawnSlot(current, table, occupants) == freeSlot);
+        }
+    }
+}
+
+TEST_CASE("Ringout.RespawnSlot.AFullTableKeepsTodaysChoice", "[BrawlerRingout]")
+{
+    const auto table = spawnpoints::authored();
+    const std::vector<glm::vec3> occupants(table.begin(), table.end());
+
+    for (uint32_t current = 0u; current < ringout::kMaxSpawnPoints; ++current)
+        REQUIRE(ringout::chooseRespawnSlot(current, table, occupants) == current);
+
+    REQUIRE(ringout::chooseRespawnSlot(ringout::SpawnSlotAllocator::kNoFreeSlot, table, occupants)
+            == ringout::SpawnSlotAllocator::kNoFreeSlot);
+}
+
+TEST_CASE("Ringout.RespawnSlot.AFreeOwnSlotIsKeptEvenWhenALowerOneIsFree", "[BrawlerRingout]")
+{
+    const auto table = spawnpoints::authored();
+    const std::vector<glm::vec3> occupants{ table[1], table[2] };
+
+    REQUIRE(ringout::chooseRespawnSlot(5u, table, occupants) == 5u);
+    REQUIRE(ringout::chooseRespawnSlot(0u, table, occupants) == 0u);
+    REQUIRE(ringout::chooseRespawnSlot(1u, table, occupants) == 0u);
+    REQUIRE(ringout::chooseRespawnSlot(2u, table, occupants) == 0u);
+
+    // An out-of-range slot stays out of range: it is the over-capacity join's placeless respawn.
+    REQUIRE(ringout::chooseRespawnSlot(ringout::SpawnSlotAllocator::kNoFreeSlot, table, {})
+            == ringout::SpawnSlotAllocator::kNoFreeSlot);
+}
+
+TEST_CASE("Ringout.RespawnSlot.OccupiedMeansALiveBodyStrictlyInsideTheRadius", "[BrawlerRingout]")
+{
+    const glm::vec3 point(3.f, 2.f, -7.f);
+    const float r = ringout::kSpawnPointOccupiedRadius;
+    REQUIRE(r == 1.f);
+    REQUIRE(r > 2.f * simulatableBrawler::StaticData{}.m_movementStaticData.capsuleRadius);
+
+    const std::vector<glm::vec3> touching{ point + glm::vec3(0.84f, 0.f, 0.f) };
+    const std::vector<glm::vec3> justInside{ point + glm::vec3(0.f, 0.f, 0.999f) };
+    const std::vector<glm::vec3> atTheRadius{ point + glm::vec3(r, 0.f, 0.f) };
+    const std::vector<glm::vec3> above{ point + simFrame::withHeight(glm::vec3(0.f), 0.5f) };
+
+    REQUIRE(ringout::spawnPointIsOccupied(point, touching));
+    REQUIRE(ringout::spawnPointIsOccupied(point, justInside));
+    REQUIRE(ringout::spawnPointIsOccupied(point, above));
+    REQUIRE_FALSE(ringout::spawnPointIsOccupied(point, atTheRadius));
+    REQUIRE_FALSE(ringout::spawnPointIsOccupied(point, {}));
 }
 
 } // namespace ringouttests

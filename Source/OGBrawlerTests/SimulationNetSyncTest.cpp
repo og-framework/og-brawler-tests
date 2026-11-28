@@ -92,11 +92,12 @@ struct MockStateSyncBuffer
 // [og-netcode-v2-input-relay T5] MockRelayedInputRing — the wire payload.
 //
 // A std::vector-backed byte buffer exposing the codec's BUFFER CONCEPT, i.e. the
-// same four methods FRelayedInputRing exposes over its TArray<uint8>. Tests
-// therefore drive the REAL RelayedInputRingCodec and the REAL
-// populateRemoteInputCache against it; only the UE replication half (NetSerialize
-// + OnRep) is stood in for, and OnRep is stood in for by calling the bound
-// callback directly, which is literally all OnRep_RelayedInputRing does.
+// same four methods og-sim's RelayRingBuffer (Network/SimPayloadBuffers.h) exposes over
+// its fixed array. Tests therefore drive the REAL RelayedInputRingCodec and the REAL
+// populateRemoteInputCache against it; only the transport half is stood in for, by
+// calling the bound callback directly, which is all SimNetChannel::storeRing does once
+// the bytes are assigned. (Was the UE replication half, NetSerialize + OnRep_RelayedInputRing,
+// deleted by og-input-latency task P5-9.)
 // ---------------------------------------------------------------------------
 
 struct MockRelayedInputRing
@@ -135,7 +136,7 @@ struct MockPredictionOwner
     // channel. [og-syncedInput-rework task 9] So is the client->server input buffer.
 
     // [T5] The relay ring + its arrival hook. `replicateRelayRing()` stands in for
-    // OnRep_RelayedInputRing, which does exactly this and nothing else.
+    // SimNetChannel::storeRing's callback call (OnRep_RelayedInputRing's until og-input-latency task P5-9).
     MockRelayedInputRing relayedInputRing;
     std::function<void(const MockRelayedInputRing&)> onRelayedInputReceived;
 
@@ -162,9 +163,9 @@ struct MockPredictionOwner
     void clearOnCorrectionStateReceivedCallback()
     { onCorrectionStateReceived = nullptr; }
 
-    // Stage 1 (Task 9): redundancy-bundle send path. The real owner builds an
-    // FInputRedundancyBundle from the queue and fires an unreliable RPC; the mock
-    // does not build a bundle (the wire type is UE-side and not under test here)
+    // Stage 1 (Task 9): redundancy-bundle send path. The real owner (SimNetChannel)
+    // builds an InputBundleBuffer from the queue and hands it to its transport; the mock
+    // does not build a bundle (the bundle bytes are SimNetChannelBrawlerTest.cpp's subject)
     // but it DOES record what the queue offered it.
     //
     // [T9 part 3] That recording is what makes the "the wire carries the
@@ -348,7 +349,7 @@ TEST_CASE("DAttack.SimulationNetSync.SendLocalInputNoProviderIsNoOp", "[DAttack]
     netSync.registerAuthorityOwner<SimulatableBrawler>(1u, authorityOwner, inputResolution);
 
     // Must not throw. (Stage 1, Task 9: now takes currentTick + redundancyDepth.)
-    netSync.sendLocalInputToAuthorityAll(0u, 5u);
+    netSync.sendLocalInputToAuthorityAll(0u, 5u, /*redundancyFrames=*/0);
 
     REQUIRE(true);
 
@@ -371,14 +372,16 @@ TEST_CASE("DAttack.SimulationNetSync.SendLocalInputNoProviderIsNoOp", "[DAttack]
 // WHAT THEY PIN. The provider branch now produces TWO different values from one
 // capture, and the split is the entire task:
 //   * the integrator + correction cache get the capture from `tick - delay`;
-//   * the outbound RPC queue gets the ORIGINAL capture at the CURRENT tick.
+//   * the outbound input queue (PendingInputQueue, which the input bundle is built
+//     from) gets the ORIGINAL capture at the CURRENT tick.
 // If the outbound half ever started carrying the delayed value, the server would
 // apply its own ServerInputDelayQueue delay ON TOP and the two ends would diverge
 // by exactly `delay` ticks — a silent, permanent mispredict that no existing test
 // would have caught. `OutboundQueueCarriesUndelayedCapture` is that guard.
 //
 // WHAT THEY DO NOT COVER. The game-thread -> physics-thread publication of the
-// delay (OnRep_ConnectionTier -> the std::atomic) is UE-side and unlinkable here;
+// delay (UESimulationSession::onConnectionTierReceived -> the std::atomic; OnRep_ConnectionTier
+// until og-input-latency task P5-9) is UE-side and unlinkable here;
 // these cases set the delay directly. As with the server-side integration suite,
 // a green run here fixes the OFFSET, not the thread timing.
 // ===========================================================================
@@ -450,7 +453,7 @@ TEST_CASE("DAttack.SimulationNetSync.OutboundQueueCarriesUndelayedCapture",
     }
 
     // Depth 5 so the whole run is offered to the send path in one call.
-    netSync.sendLocalInputToAuthorityAll(kLastTick, 5u);
+    netSync.sendLocalInputToAuthorityAll(kLastTick, 5u, /*redundancyFrames=*/0);
 
     REQUIRE_FALSE(predictionOwner.sentSlots.empty());
     for (const auto& slot : predictionOwner.sentSlots)
@@ -746,7 +749,9 @@ namespace
     }
 
     // An authoritative correction for `tick` carrying `ref`, delivered through the
-    // real OnRep-bound callback into the real injectCorrectionState.
+    // real correction callback registerPredictionOwner binds (the one og-sim-net's
+    // SimNetChannel::storeCorrection calls; an OnRep's until og-input-latency task P5-7)
+    // into the real injectCorrectionState.
     void landCorrection(MockPredictionOwner& owner, unsigned int tick, uint32 ref)
     {
         REQUIRE(owner.onCorrectionStateReceived != nullptr);
@@ -816,7 +821,8 @@ TEST_CASE("DAttack.SimulationNetSync.RelayProbeMeasuresArrivalCadenceInCaptureTi
     REQUIRE(arrival.sampleCount() == 0u);
     REQUIRE(arrival.noAdvance() == 0u);
 
-    // Three real OnReps, delivered BACK TO BACK — so the local spacing is 1 — each
+    // Three ring arrivals through the real relay callback (the one og-sim-net's
+    // SimNetChannel::storeRing calls), delivered BACK TO BACK — so the local spacing is 1 — each
     // carrying a newest capture tick five ahead of the last. Only one of those two
     // numbers can be the reported gap, and it must be the capture-tick one:
     // `depth` is denominated in capture ticks, so a local-tick p99 could not
@@ -877,7 +883,8 @@ TEST_CASE("DAttack.SimulationNetSync.RelayArrivalLossCounterChargesTheBurstNotTh
     REQUIRE(arrival.sampleCount() == 0u);       // the first arrival seeds, not samples
 
     // ⭐ A FLUSH ROUND. Captures 301, 302 and 303 are published in ONE replication,
-    // which is exactly what `ASimulationInputRelay::PreReplication` does. The
+    // which is exactly what SimNetServer::flushRelays does through RelayRingStager::flush
+    // (Was `ASimulationInputRelay::PreReplication`, deleted by og-input-latency task P5-9). The
     // watermark advances by 3 and NOTHING WAS LOST.
     for (uint32 capture = 301u; capture <= 303u; ++capture)
         relayWrite(remote.relayedInputRing, capture, 3u, static_cast<float>(capture), /*depth=*/3);
