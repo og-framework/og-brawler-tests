@@ -251,6 +251,24 @@ TEST_CASE("ControlsHud: every table string is 7-bit ASCII, at most 64 characters
 	}
 }
 
+TEST_CASE("ControlsHud: the swapped-sticks entry says the right stick never turns the aim and the released left stick holds it",
+	"[CharacterViz][ControlsHud]")
+{
+	const ControlModeEntry* entry = findControlModeEntry(&dInput::gameMapping::SetSchemeAimRelativeSwapped);
+	REQUIRE(entry != nullptr);
+	const std::vector<std::string> lines(entry->lines.begin(), entry->lines.end());
+	const std::vector<std::string> expected = {
+		"As Aim-relative, with the gamepad sticks swapped:",
+		"  the right stick moves, the left stick aims.",
+		"The right stick never turns the aim; with the left stick",
+		"  released, the aim stays where it last pointed.",
+		"Keyboard and mouse work as in Aim-relative.",
+		"Gamepad: right stick released, the left stick moves and aims.",
+	};
+	CHECK(lines == expected);
+	CHECK(entry->linesWhenOn.empty());
+}
+
 } // namespace brawlerControlsHudTextsTest
 
 #endif // WITH_LOW_LEVEL_TESTS

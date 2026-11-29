@@ -17,6 +17,7 @@
 #include <cstring>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace stickRoutingTest
 {
@@ -760,6 +761,746 @@ TEST_CASE("StickRouting: SetVariable sets g_backStopMaxMagnitude, clamped to [0,
 	CHECK(dAttackMachineSimulation::g_backStopMaxMagnitude.load() == 0.f);
 	CHECK(dAttackMachineSimulation::refusedVariableReason("BackStopMaxMagnitude") == nullptr);
 	dAttackMachineSimulation::g_backStopMaxMagnitude = saved;
+}
+
+using dInput::stickRouting::DirectionSources;
+using dInput::stickRouting::RoutingSettings;
+
+namespace cdff6e1Reference
+{
+LogicalSticks routeSticks(
+	const StickSources& sources,
+	dAttackMachineSimulation::MovementScheme scheme,
+	bool legacySwap,
+	bool feedsAim,
+	float moveDeadzone,
+	float backStopMaxMagnitude)
+{
+	using dInput::stickRouting::clampUnit;
+	using dInput::stickRouting::inBackStopZone;
+	if (scheme == dAttackMachineSimulation::MovementScheme::AimRelativeSwapped)
+	{
+		const bool rightStickNeutral =
+			glm::dot(sources.rightStick, sources.rightStick) <= moveDeadzone * moveDeadzone;
+		if (!(rightStickNeutral && feedsAim))
+		{
+			const glm::vec2 move = clampUnit(sources.moveKeys + sources.rightStick);
+			if (inBackStopZone(move, moveDeadzone, backStopMaxMagnitude))
+				return { glm::vec2(0.f, 0.f), sources.leftStick };
+			return { move, sources.leftStick };
+		}
+		return { clampUnit(sources.moveKeys + sources.leftStick), sources.rightStick };
+	}
+
+	const glm::vec2 keysAndLeft = clampUnit(sources.moveKeys + sources.leftStick);
+	if (legacySwap)
+		return { sources.rightStick, keysAndLeft };
+	return { keysAndLeft, sources.rightStick };
+}
+
+struct BrawlerInputSample
+{
+	const DirectionSources& sources;
+	const RoutingSettings& globals;
+
+	glm::vec2 getMoveStick() const
+	{
+		return cdff6e1Reference::routeSticks(sources.sticks, globals.scheme, globals.legacySwap, globals.feedsAim,
+			globals.moveDeadzone, globals.backStopMaxMagnitude).move;
+	}
+
+	glm::vec2 getAimStick() const
+	{
+		return cdff6e1Reference::routeSticks(sources.sticks, globals.scheme, globals.legacySwap, globals.feedsAim,
+			globals.moveDeadzone, globals.backStopMaxMagnitude).aim;
+	}
+
+	glm::vec3 buildAimDirection() const
+	{
+		if (const std::optional<glm::vec3> lookAim = dInput::stickRouting::cameraLookAim(
+				globals.scheme, sources.blockLook, sources.camForward))
+			return *lookAim;
+
+		const float aimDeadzone = globals.aimDeadzone;
+		const glm::vec3 aimStick3 = simFrame::fromForwardRight(getAimStick(), 0.f);
+		if (glm::length(aimStick3) > aimDeadzone)
+		{
+			glm::vec3 aimReference = sources.camForward;
+			if (globals.scheme == dAttackMachineSimulation::MovementScheme::MoveRelativeAim)
+			{
+				const glm::vec3 moveDir = buildMoveDirectionWorld();
+				if (glm::length(moveDir) > KINDA_SMALL_NUMBER)
+					aimReference = moveDir;
+			}
+			return dInput::stickRouting::cameraRelativeDirection(aimReference, aimStick3);
+		}
+
+		const float moveDeadzone = globals.moveDeadzone;
+		const glm::vec3 moveStick3 = simFrame::fromForwardRight(getMoveStick(), 0.f);
+		if (globals.feedsAim
+			&& sources.lastInputWasGamepad
+			&& glm::length(moveStick3) > moveDeadzone)
+			return dInput::stickRouting::cameraRelativeDirection(sources.camForward, moveStick3);
+
+		if (glm::length(sources.mouseAim) > 0.2f)
+			return glm::normalize(sources.mouseAim);
+		const glm::vec3 cf = simFrame::flatten(sources.camForward);
+		return glm::normalize(cf);
+	}
+
+	glm::vec3 buildMoveDirectionWorldFor(const glm::vec3& referenceForward) const
+	{
+		return dInput::stickRouting::cameraRelativeDirection(referenceForward, simFrame::fromForwardRight(getMoveStick(), 0.f));
+	}
+
+	glm::vec3 buildMoveDirectionWorld() const
+	{
+		const float moveDeadzone = globals.moveDeadzone;
+		if (glm::length(getMoveStick()) < moveDeadzone)
+			return glm::vec3(0.f, 0.f, 0.f);
+
+		if (dAttackMachineSimulation::isAimRelativeFamily(globals.scheme))
+		{
+			const float aimDeadzone = globals.aimDeadzone;
+			const bool aimStickActive = glm::length(getAimStick()) > aimDeadzone;
+			const bool gamepadAimFallback =
+				globals.feedsAim
+				&& !aimStickActive
+				&& sources.lastInputWasGamepad;
+			if (!gamepadAimFallback)
+				return buildMoveDirectionWorldFor(buildAimDirection());
+		}
+		return buildMoveDirectionWorldFor(sources.camForward);
+	}
+};
+} // namespace cdff6e1Reference
+
+constexpr float kShippedAimDeadzone = 0.2f;
+
+bool bitIdentical(const glm::vec3& a, const glm::vec3& b)
+{
+	return std::memcmp(&a, &b, sizeof(glm::vec3)) == 0;
+}
+
+RoutingSettings shippedSettings(MovementScheme scheme, bool legacySwap = false, bool feedsAim = true)
+{
+	return RoutingSettings{ scheme, legacySwap, feedsAim, kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude };
+}
+
+glm::vec3 referenceAim(const DirectionSources& sources, const RoutingSettings& settings)
+{
+	return cdff6e1Reference::BrawlerInputSample{ sources, settings }.buildAimDirection();
+}
+
+glm::vec3 referenceMove(const DirectionSources& sources, const RoutingSettings& settings)
+{
+	return cdff6e1Reference::BrawlerInputSample{ sources, settings }.buildMoveDirectionWorld();
+}
+
+const glm::vec3 kCameraForward = cameraForwardFromDegrees(55.f, 30.f);
+const glm::vec3 kMouseAim = glm::normalize(glm::vec3(0.6f, 0.f, -0.8f));
+const glm::vec3 kHeldAim = glm::normalize(glm::vec3(-0.8f, 0.f, 0.6f));
+
+DirectionSources gamepadSources(const glm::vec2& left, const glm::vec2& right, std::optional<glm::vec3> lastAim,
+	const glm::vec3& mouseAim = glm::vec3(0.f, 0.f, 0.f))
+{
+	return DirectionSources{ StickSources{ glm::vec2(0.f, 0.f), left, right }, kCameraForward, mouseAim, false, true,
+		lastAim };
+}
+
+TEST_CASE("StickRouting: the aim-hold tests use the shipped deadzones",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	CHECK(dAttackMachineSimulation::g_moveStickDeadzone.load() == kMoveDeadzone);
+	CHECK(dAttackMachineSimulation::g_aimStickDeadzone.load() == kShippedAimDeadzone);
+	CHECK(dAttackMachineSimulation::g_gamepadMoveStickFeedsAim.load());
+	STATIC_REQUIRE(dInput::stickRouting::kMinMoveReferenceLength == KINDA_SMALL_NUMBER);
+}
+
+TEST_CASE("StickRouting: the move direction and the routed sticks are bit-identical to cdff6e1's in all four schemes",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 keys[] = { { 0.f, 0.f }, { 1.f, 0.f }, { 0.f, -1.f }, { -1.f, 1.f } };
+	const glm::vec2 lefts[] = { { 0.f, 0.f }, { 0.1f, 0.05f }, { kShippedAimDeadzone, 0.f }, { 0.3f, 0.4f },
+		{ -0.9f, -0.2f }, { 0.f, 0.3f } };
+	const glm::vec2 rights[] = { { 0.f, 0.f }, { 0.1f, -0.05f }, { kMoveDeadzone, 0.f }, { 0.151f, 0.f },
+		{ 0.f, 0.3f }, { 0.6f, -0.6f }, { -1.f, 0.f } };
+	const glm::vec3 cameras[] = { kCameraForward, cameraForwardFromDegrees(20.f, -135.f) };
+	const glm::vec3 mouseAims[] = { glm::vec3(0.f, 0.f, 0.f), kMouseAim, glm::vec3(0.1f, 0.f, 0.f) };
+	const std::optional<glm::vec3> lastAims[] = { std::nullopt, kHeldAim, glm::normalize(glm::vec3(0.f, 0.f, 1.f)) };
+
+	int cases = 0;
+	int moveMismatches = 0;
+	int routedMismatches = 0;
+	int aimMismatchesWithoutHold = 0;
+	int heldWhileMoving = 0;
+	int heldWhileIdle = 0;
+	int heldWhileIdleInAimRelative = 0;
+	int movedAroundTheAim = 0;
+	for (const MovementScheme scheme : { MovementScheme::CameraRelative, MovementScheme::AimRelative,
+			 MovementScheme::MoveRelativeAim, MovementScheme::AimRelativeSwapped })
+	for (const bool legacySwap : { false, true })
+	for (const bool feedsAim : { false, true })
+	for (const bool lastInputWasGamepad : { false, true })
+	for (const bool blockLook : { false, true })
+	for (const glm::vec2& k : keys)
+	for (const glm::vec2& left : lefts)
+	for (const glm::vec2& right : rights)
+	for (const glm::vec3& camera : cameras)
+	for (const glm::vec3& mouse : mouseAims)
+	for (const std::optional<glm::vec3>& lastAim : lastAims)
+	{
+		++cases;
+		const RoutingSettings settings{ scheme, legacySwap, feedsAim, kMoveDeadzone, kShippedAimDeadzone,
+			kBackStopMaxMagnitude };
+		const DirectionSources sources{ StickSources{ k, left, right }, camera, mouse, blockLook, lastInputWasGamepad,
+			lastAim };
+
+		const LogicalSticks routed = routeSticks(sources.sticks, scheme, legacySwap, feedsAim, kMoveDeadzone,
+			kBackStopMaxMagnitude);
+		const LogicalSticks expectedRouted = cdff6e1Reference::routeSticks(sources.sticks, scheme, legacySwap, feedsAim,
+			kMoveDeadzone, kBackStopMaxMagnitude);
+		routedMismatches += bitIdentical(routed, expectedRouted) ? 0 : 1;
+
+		const glm::vec3 move = dInput::stickRouting::moveDirectionWorld(sources, settings);
+		const glm::vec3 expectedMove = referenceMove(sources, settings);
+		if (!bitIdentical(move, expectedMove))
+		{
+			if (moveMismatches == 0)
+			{
+				CAPTURE(static_cast<int>(scheme), legacySwap, feedsAim, lastInputWasGamepad, blockLook, k.x, k.y,
+					left.x, left.y, right.x, right.y, lastAim.has_value(), move.x, move.y, move.z,
+					expectedMove.x, expectedMove.y, expectedMove.z);
+				CHECK(bitIdentical(move, expectedMove));
+			}
+			++moveMismatches;
+		}
+
+		const bool rightMoves = glm::dot(right, right) > kMoveDeadzone * kMoveDeadzone;
+		const bool idle = !rightMoves && glm::length(expectedRouted.move) <= kMoveDeadzone;
+		const bool hold = scheme == MovementScheme::AimRelativeSwapped && feedsAim && lastInputWasGamepad
+			&& glm::length(expectedRouted.aim) <= kShippedAimDeadzone && (rightMoves || idle);
+		if (hold && idle && lastAim.has_value())
+			++heldWhileIdle;
+		const bool aimRelativeIdleHold = scheme == MovementScheme::AimRelative && feedsAim && lastInputWasGamepad
+			&& !blockLook && glm::length(expectedRouted.aim) <= kShippedAimDeadzone
+			&& glm::length(expectedRouted.move) <= kMoveDeadzone;
+		if (aimRelativeIdleHold && lastAim.has_value())
+			++heldWhileIdleInAimRelative;
+		if (!hold && !(aimRelativeIdleHold && lastAim.has_value())
+			&& !bitIdentical(dInput::stickRouting::aimDirection(sources, settings), referenceAim(sources, settings)))
+			++aimMismatchesWithoutHold;
+		if (hold && lastAim.has_value() && glm::length(expectedMove) > 0.f)
+			++heldWhileMoving;
+		const bool aimStickActive = glm::length(expectedRouted.aim) > kShippedAimDeadzone;
+		if (dAttackMachineSimulation::isAimRelativeFamily(scheme) && glm::length(expectedMove) > 0.f
+			&& !(feedsAim && !aimStickActive && lastInputWasGamepad))
+			++movedAroundTheAim;
+	}
+	CHECK(cases == 4 * 2 * 2 * 2 * 2 * 4 * 6 * 7 * 2 * 3 * 3);
+	CHECK(moveMismatches == 0);
+	CHECK(routedMismatches == 0);
+	CHECK(aimMismatchesWithoutHold == 0);
+	CHECK(heldWhileMoving > 1000);
+	CHECK(heldWhileIdle > 200);
+	CHECK(heldWhileIdleInAimRelative == 204);
+	CHECK(movedAroundTheAim > 10000);
+}
+
+TEST_CASE("StickRouting: scheme 3 holds the last aim while the right stick moves and the left stick is in its deadzone",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	REQUIRE(dInput::stickRouting::inBackStopZone(glm::vec2(0.f, 0.3f), kMoveDeadzone, kBackStopMaxMagnitude));
+	const glm::vec2 movingRights[] = { { 0.7f, 0.f }, { -0.5f, -0.5f }, { 0.f, 0.3f }, { 0.151f, 0.f },
+		{ 0.f, -0.151f }, { 0.11f, 0.11f } };
+	const glm::vec2 restingLefts[] = { { 0.f, 0.f }, { 0.1f, 0.1f }, { kShippedAimDeadzone, 0.f },
+		{ 0.f, -kShippedAimDeadzone } };
+	int checked = 0;
+	for (const glm::vec2& right : movingRights)
+		for (const glm::vec2& left : restingLefts)
+			for (const bool legacySwap : { false, true })
+			{
+				CAPTURE(right.x, right.y, left.x, left.y, legacySwap);
+				const DirectionSources sources = gamepadSources(left, right, kHeldAim, kMouseAim);
+				const RoutingSettings swappedSettings = shippedSettings(MovementScheme::AimRelativeSwapped, legacySwap);
+				CHECK(dInput::stickRouting::holdsLastAim(sources.sticks, MovementScheme::AimRelativeSwapped, true, true,
+					kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+				CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, swappedSettings), kHeldAim));
+				++checked;
+			}
+	CHECK(checked == 6 * 4 * 2);
+
+	const glm::vec2 right(0.f, -0.8f);
+	const glm::vec3 fromRightStick = dInput::stickRouting::cameraRelativeDirection(kCameraForward,
+		simFrame::fromForwardRight(right, 0.f));
+	CHECK_FALSE(bitIdentical(referenceAim(gamepadSources({ 0.f, 0.f }, right, kHeldAim), settings), kHeldAim));
+	CHECK(bitIdentical(referenceAim(gamepadSources({ 0.f, 0.f }, right, kHeldAim), settings), fromRightStick));
+}
+
+TEST_CASE("StickRouting: before any aim exists, the hold falls back to the mouse aim or the camera forward, never the right stick",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	for (const glm::vec2& right : { glm::vec2(0.7f, 0.f), glm::vec2(0.f, 0.3f), glm::vec2(0.f, -0.151f) })
+	{
+		CAPTURE(right.x, right.y);
+		CHECK(bitIdentical(dInput::stickRouting::aimDirection(gamepadSources({ 0.f, 0.f }, right, std::nullopt, kMouseAim),
+			settings), glm::normalize(kMouseAim)));
+		CHECK(bitIdentical(dInput::stickRouting::aimDirection(gamepadSources({ 0.f, 0.f }, right, std::nullopt), settings),
+			glm::normalize(simFrame::flatten(kCameraForward))));
+	}
+}
+
+TEST_CASE("StickRouting: in scheme 3 an active left stick aims, with no hold",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	for (const glm::vec2& left : { glm::vec2(0.201f, 0.f), glm::vec2(0.5f, 0.5f), glm::vec2(-1.f, 0.f) })
+		for (const glm::vec2& right : { glm::vec2(0.7f, 0.f), glm::vec2(0.f, 0.3f) })
+		{
+			CAPTURE(left.x, left.y, right.x, right.y);
+			const DirectionSources sources = gamepadSources(left, right, kHeldAim, kMouseAim);
+			CHECK_FALSE(dInput::stickRouting::holdsLastAim(sources.sticks, MovementScheme::AimRelativeSwapped, true, true,
+				kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+			const glm::vec3 aim = dInput::stickRouting::aimDirection(sources, settings);
+			CHECK(bitIdentical(aim, dInput::stickRouting::cameraRelativeDirection(kCameraForward,
+				simFrame::fromForwardRight(left, 0.f))));
+			CHECK(bitIdentical(aim, referenceAim(sources, settings)));
+		}
+}
+
+TEST_CASE("StickRouting: in scheme 3 a neutral right stick with the left stick moving is row 4 as before: no hold, the left stick moves and aims",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	for (const glm::vec2& right : { glm::vec2(0.f, 0.f), glm::vec2(0.1f, -0.05f), glm::vec2(kMoveDeadzone, 0.f) })
+		for (const glm::vec2& left : { glm::vec2(0.151f, 0.f), glm::vec2(0.5f, 0.5f), glm::vec2(0.f, 0.3f), glm::vec2(-1.f, 0.f) })
+		{
+			CAPTURE(right.x, right.y, left.x, left.y);
+			const DirectionSources sources = gamepadSources(left, right, kHeldAim, kMouseAim);
+			CHECK_FALSE(dInput::stickRouting::holdsLastAim(sources.sticks, MovementScheme::AimRelativeSwapped, true, true,
+				kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+			CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, settings), referenceAim(sources, settings)));
+		}
+	const glm::vec2 left(0.5f, 0.5f);
+	CHECK(bitIdentical(dInput::stickRouting::aimDirection(gamepadSources(left, { 0.f, 0.f }, kHeldAim), settings),
+		dInput::stickRouting::cameraRelativeDirection(kCameraForward, simFrame::fromForwardRight(left, 0.f))));
+}
+
+TEST_CASE("StickRouting: schemes 0 and 2 never hold the aim",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	int checked = 0;
+	for (const MovementScheme scheme : { MovementScheme::CameraRelative, MovementScheme::MoveRelativeAim })
+		for (const bool legacySwap : { false, true })
+			for (const glm::vec2& right : { glm::vec2(0.f, 0.f), glm::vec2(0.7f, 0.f), glm::vec2(0.f, 0.3f) })
+				for (const glm::vec2& left : { glm::vec2(0.f, 0.f), glm::vec2(0.1f, 0.f), glm::vec2(0.6f, 0.f) })
+				{
+					CAPTURE(static_cast<int>(scheme), legacySwap, right.x, right.y, left.x, left.y);
+					const DirectionSources sources = gamepadSources(left, right, kHeldAim, kMouseAim);
+					const RoutingSettings settings = shippedSettings(scheme, legacySwap);
+					CHECK_FALSE(dInput::stickRouting::holdsLastAim(sources.sticks, scheme, true, true, kMoveDeadzone,
+						kShippedAimDeadzone, kBackStopMaxMagnitude));
+					CHECK_FALSE(dInput::stickRouting::aimRelativeIdleHoldsLastAim(sources.sticks, scheme, legacySwap, true,
+						true, kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+					CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, settings), referenceAim(sources, settings)));
+					++checked;
+				}
+	CHECK(checked == 2 * 2 * 3 * 3);
+}
+
+TEST_CASE("StickRouting: scheme 3 does not hold with the move-stick fallback off or the latch on keyboard and mouse",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 right(0.7f, 0.f);
+	const DirectionSources sources = gamepadSources({ 0.f, 0.f }, right, kHeldAim, kMouseAim);
+	CHECK_FALSE(dInput::stickRouting::holdsLastAim(sources.sticks, MovementScheme::AimRelativeSwapped, false, true,
+		kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+	CHECK_FALSE(dInput::stickRouting::holdsLastAim(sources.sticks, MovementScheme::AimRelativeSwapped, true, false,
+		kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+
+	const RoutingSettings fallbackOff = shippedSettings(MovementScheme::AimRelativeSwapped, false, false);
+	CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, fallbackOff), glm::normalize(kMouseAim)));
+	CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, fallbackOff), referenceAim(sources, fallbackOff)));
+
+	DirectionSources keyboardAndMouse = sources;
+	keyboardAndMouse.lastInputWasGamepad = false;
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	CHECK(bitIdentical(dInput::stickRouting::aimDirection(keyboardAndMouse, settings), glm::normalize(kMouseAim)));
+	CHECK(bitIdentical(dInput::stickRouting::aimDirection(keyboardAndMouse, settings),
+		referenceAim(keyboardAndMouse, settings)));
+}
+
+struct AimHoldFrame
+{
+	glm::vec2 left;
+	glm::vec2 right;
+	bool lastInputWasGamepad = true;
+};
+
+struct AimHoldRun
+{
+	std::vector<glm::vec3> aims;
+	std::vector<glm::vec3> referenceAims;
+	int moveMismatches = 0;
+};
+
+AimHoldRun runFrames(const std::vector<AimHoldFrame>& frames, const glm::vec3& mouseAim)
+{
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	std::optional<glm::vec3> lastAim;
+	AimHoldRun run;
+	for (const AimHoldFrame& frame : frames)
+	{
+		DirectionSources sources = gamepadSources(frame.left, frame.right, lastAim, mouseAim);
+		sources.lastInputWasGamepad = frame.lastInputWasGamepad;
+		const glm::vec3 aim = dInput::stickRouting::aimDirection(sources, settings);
+		run.aims.push_back(aim);
+		run.referenceAims.push_back(referenceAim(sources, settings));
+		run.moveMismatches += bitIdentical(dInput::stickRouting::moveDirectionWorld(sources, settings),
+			referenceMove(sources, settings)) ? 0 : 1;
+		lastAim = aim;
+	}
+	return run;
+}
+
+TEST_CASE("StickRouting: aiming with the left stick, releasing it, then moving with the right stick keeps the aim exactly",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 aimLeft(0.5f, -0.5f);
+	const glm::vec2 moveRight(0.7f, 0.2f);
+	const glm::vec3 leftAim = dInput::stickRouting::cameraRelativeDirection(kCameraForward,
+		simFrame::fromForwardRight(aimLeft, 0.f));
+
+	SECTION("the right stick already moving while the left stick aims and is released")
+	{
+		const AimHoldRun run = runFrames({ { aimLeft, moveRight }, { aimLeft, moveRight }, { glm::vec2(0.1f, 0.f), moveRight },
+			{ glm::vec2(0.f, 0.f), moveRight }, { glm::vec2(0.f, 0.f), glm::vec2(-0.6f, 0.6f) },
+			{ glm::vec2(0.f, 0.f), glm::vec2(0.f, 0.3f) } }, kMouseAim);
+		for (const glm::vec3& aim : run.aims)
+			CHECK(bitIdentical(aim, leftAim));
+		CHECK_FALSE(bitIdentical(run.referenceAims[3], leftAim));
+		CHECK(run.moveMismatches == 0);
+	}
+	SECTION("the left stick alone, then released in the frame the right stick takes over")
+	{
+		const AimHoldRun run = runFrames({ { aimLeft, glm::vec2(0.f, 0.f) }, { glm::vec2(0.f, 0.f), moveRight },
+			{ glm::vec2(0.f, 0.f), moveRight } }, kMouseAim);
+		CHECK(bitIdentical(run.aims[0], leftAim));
+		CHECK(bitIdentical(run.aims[1], leftAim));
+		CHECK(bitIdentical(run.aims[2], leftAim));
+		CHECK(run.moveMismatches == 0);
+	}
+	SECTION("a frame with both sticks released in between: the aim stays the left stick's through it")
+	{
+		const AimHoldRun run = runFrames({ { aimLeft, glm::vec2(0.f, 0.f) }, { glm::vec2(0.f, 0.f), glm::vec2(0.f, 0.f) },
+			{ glm::vec2(0.f, 0.f), moveRight } }, kMouseAim);
+		CHECK(bitIdentical(run.aims[0], leftAim));
+		CHECK(bitIdentical(run.aims[1], leftAim));
+		CHECK(bitIdentical(run.aims[2], leftAim));
+		CHECK(bitIdentical(run.referenceAims[1], glm::normalize(kMouseAim)));
+		CHECK(run.moveMismatches == 0);
+	}
+}
+
+TEST_CASE("StickRouting: releasing the right stick, then using the left stick alone, aims and moves as before",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const AimHoldRun run = runFrames({ { glm::vec2(0.5f, -0.5f), glm::vec2(0.7f, 0.f) }, { glm::vec2(0.f, 0.f), glm::vec2(0.7f, 0.f) },
+		{ glm::vec2(0.f, 0.f), glm::vec2(0.f, 0.f) }, { glm::vec2(-0.6f, 0.3f), glm::vec2(0.f, 0.f) },
+		{ glm::vec2(0.1f, 0.f), glm::vec2(0.f, 0.f) } }, kMouseAim);
+	REQUIRE(run.aims.size() == 5u);
+	CHECK(bitIdentical(run.aims[1], run.aims[0]));
+	CHECK(bitIdentical(run.aims[2], run.aims[0]));
+	CHECK(bitIdentical(run.aims[3], run.referenceAims[3]));
+	CHECK(bitIdentical(run.aims[3], dInput::stickRouting::cameraRelativeDirection(kCameraForward,
+		simFrame::fromForwardRight(glm::vec2(-0.6f, 0.3f), 0.f))));
+	CHECK(bitIdentical(run.aims[4], run.aims[3]));
+	CHECK(run.moveMismatches == 0);
+}
+
+TEST_CASE("StickRouting: aim with the left stick, release both sticks, idle, then push the right stick: the aim is the left stick's",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 aimLeft(-0.4f, -0.7f);
+	const glm::vec3 leftAim = dInput::stickRouting::cameraRelativeDirection(kCameraForward,
+		simFrame::fromForwardRight(aimLeft, 0.f));
+	for (const int idleFrames : { 1, 2, 30, 600 })
+		for (const glm::vec3& mouseAim : { glm::vec3(0.f, 0.f, 0.f), kMouseAim })
+			for (const glm::vec2& restingLeft : { glm::vec2(0.f, 0.f), glm::vec2(0.1f, -0.05f), glm::vec2(kMoveDeadzone, 0.f) })
+			{
+				CAPTURE(idleFrames, glm::length(mouseAim), restingLeft.x, restingLeft.y);
+				std::vector<AimHoldFrame> frames = { { aimLeft, glm::vec2(0.f, 0.f) } };
+				for (int frame = 0; frame < idleFrames; ++frame)
+					frames.push_back({ restingLeft, glm::vec2(0.f, 0.f) });
+				frames.push_back({ glm::vec2(0.f, 0.f), glm::vec2(0.7f, 0.2f) });
+				frames.push_back({ glm::vec2(0.f, 0.f), glm::vec2(0.f, 0.3f) });
+				const AimHoldRun run = runFrames(frames, mouseAim);
+				int notTheLeftAim = 0;
+				for (const glm::vec3& aim : run.aims)
+					notTheLeftAim += bitIdentical(aim, leftAim) ? 0 : 1;
+				CHECK(notTheLeftAim == 0);
+				CHECK_FALSE(bitIdentical(run.referenceAims[1], leftAim));
+				CHECK(run.moveMismatches == 0);
+			}
+}
+
+TEST_CASE("StickRouting: in scheme 3 the idle hold ends when the mouse moves (the latch), and before any aim it is the old fallback",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 aimLeft(0.5f, -0.5f);
+	const glm::vec3 leftAim = dInput::stickRouting::cameraRelativeDirection(kCameraForward,
+		simFrame::fromForwardRight(aimLeft, 0.f));
+	const glm::vec2 rest(0.f, 0.f);
+	const AimHoldRun run = runFrames({ { aimLeft, rest }, { rest, rest }, { rest, rest, false }, { rest, rest, false },
+		{ rest, glm::vec2(0.7f, 0.f) }, { rest, rest } }, kMouseAim);
+	REQUIRE(run.aims.size() == 6u);
+	CHECK(bitIdentical(run.aims[1], leftAim));
+	CHECK(bitIdentical(run.aims[2], glm::normalize(kMouseAim)));
+	CHECK(bitIdentical(run.aims[2], run.referenceAims[2]));
+	CHECK(bitIdentical(run.aims[3], run.referenceAims[3]));
+	for (std::size_t frame = 4; frame < run.aims.size(); ++frame)
+	{
+		CAPTURE(frame);
+		CHECK(bitIdentical(run.aims[frame], glm::normalize(kMouseAim)));
+	}
+	CHECK(run.moveMismatches == 0);
+
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelativeSwapped);
+	for (const glm::vec3& mouseAim : { glm::vec3(0.f, 0.f, 0.f), kMouseAim })
+	{
+		const DirectionSources idle = gamepadSources(rest, rest, std::nullopt, mouseAim);
+		CHECK(dInput::stickRouting::holdsLastAim(idle.sticks, MovementScheme::AimRelativeSwapped, true, true, kMoveDeadzone,
+			kShippedAimDeadzone, kBackStopMaxMagnitude));
+		CHECK(bitIdentical(dInput::stickRouting::aimDirection(idle, settings), referenceAim(idle, settings)));
+	}
+}
+
+struct AimRelativeFrame
+{
+	glm::vec2 left;
+	glm::vec2 right;
+	bool lastInputWasGamepad = true;
+	bool blockLook = false;
+	glm::vec2 moveKeys = glm::vec2(0.f, 0.f);
+};
+
+AimHoldRun runAimRelativeFrames(const std::vector<AimRelativeFrame>& frames, const glm::vec3& mouseAim,
+	const RoutingSettings& settings = shippedSettings(MovementScheme::AimRelative))
+{
+	std::optional<glm::vec3> lastAim;
+	AimHoldRun run;
+	for (const AimRelativeFrame& frame : frames)
+	{
+		const DirectionSources sources{ StickSources{ frame.moveKeys, frame.left, frame.right }, kCameraForward, mouseAim,
+			frame.blockLook, frame.lastInputWasGamepad, lastAim };
+		const glm::vec3 aim = dInput::stickRouting::aimDirection(sources, settings);
+		run.aims.push_back(aim);
+		run.referenceAims.push_back(referenceAim(sources, settings));
+		run.moveMismatches += bitIdentical(dInput::stickRouting::moveDirectionWorld(sources, settings),
+			referenceMove(sources, settings)) ? 0 : 1;
+		lastAim = aim;
+	}
+	return run;
+}
+
+glm::vec3 stickAim(const glm::vec2& stick)
+{
+	return dInput::stickRouting::cameraRelativeDirection(kCameraForward, simFrame::fromForwardRight(stick, 0.f));
+}
+
+TEST_CASE("StickRouting: scheme 1 holds the last aim with both routed sticks at rest, on the gamepad with the fallback on, up to both deadzones",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	struct Sticks { glm::vec2 left; glm::vec2 right; };
+	const Sticks restingWithoutSwap[] = { { { 0.f, 0.f }, { 0.f, 0.f } }, { { 0.1f, -0.05f }, { 0.1f, 0.1f } },
+		{ { kMoveDeadzone, 0.f }, { kShippedAimDeadzone, 0.f } }, { { 0.f, 0.f }, { 0.f, -kShippedAimDeadzone } } };
+	const Sticks restingWithSwap[] = { { { 0.f, 0.f }, { 0.f, 0.f } }, { { 0.1f, 0.1f }, { 0.1f, -0.05f } },
+		{ { kShippedAimDeadzone, 0.f }, { kMoveDeadzone, 0.f } }, { { 0.f, -kShippedAimDeadzone }, { 0.f, 0.f } } };
+	int held = 0;
+	for (const bool legacySwap : { false, true })
+		for (const Sticks& sticks : legacySwap ? restingWithSwap : restingWithoutSwap)
+			for (const glm::vec3& mouseAim : { glm::vec3(0.f, 0.f, 0.f), kMouseAim })
+			{
+				CAPTURE(legacySwap, sticks.left.x, sticks.left.y, sticks.right.x, sticks.right.y, glm::length(mouseAim));
+				const DirectionSources sources = gamepadSources(sticks.left, sticks.right, kHeldAim, mouseAim);
+				const RoutingSettings settings = shippedSettings(MovementScheme::AimRelative, legacySwap);
+				CHECK(dInput::stickRouting::aimRelativeIdleHoldsLastAim(sources.sticks, MovementScheme::AimRelative,
+					legacySwap, true, true, kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+				CHECK_FALSE(dInput::stickRouting::holdsLastAim(sources.sticks, MovementScheme::AimRelative, true, true,
+					kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+				CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, settings), kHeldAim));
+				CHECK_FALSE(bitIdentical(referenceAim(sources, settings), kHeldAim));
+				CHECK(bitIdentical(dInput::stickRouting::moveDirectionWorld(sources, settings), referenceMove(sources, settings)));
+				++held;
+			}
+	CHECK(held == 2 * 4 * 2);
+
+	const Sticks activeWithoutSwap[] = { { { 0.151f, 0.f }, { 0.f, 0.f } }, { { 0.f, 0.f }, { 0.201f, 0.f } },
+		{ { -0.6f, 0.3f }, { 0.f, 0.f } }, { { 0.f, 0.f }, { 0.f, -0.9f } } };
+	const Sticks activeWithSwap[] = { { { 0.f, 0.f }, { 0.151f, 0.f } }, { { 0.201f, 0.f }, { 0.f, 0.f } } };
+	for (const bool legacySwap : { false, true })
+		for (const Sticks& sticks : legacySwap ? std::vector<Sticks>(std::begin(activeWithSwap), std::end(activeWithSwap))
+												: std::vector<Sticks>(std::begin(activeWithoutSwap), std::end(activeWithoutSwap)))
+		{
+			CAPTURE(legacySwap, sticks.left.x, sticks.left.y, sticks.right.x, sticks.right.y);
+			const DirectionSources sources = gamepadSources(sticks.left, sticks.right, kHeldAim, kMouseAim);
+			const RoutingSettings settings = shippedSettings(MovementScheme::AimRelative, legacySwap);
+			CHECK_FALSE(dInput::stickRouting::aimRelativeIdleHoldsLastAim(sources.sticks, MovementScheme::AimRelative,
+				legacySwap, true, true, kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+			CHECK(bitIdentical(dInput::stickRouting::aimDirection(sources, settings), referenceAim(sources, settings)));
+		}
+
+	DirectionSources dpad = gamepadSources({ 0.f, 0.f }, { 0.f, 0.f }, kHeldAim, kMouseAim);
+	dpad.sticks.moveKeys = glm::vec2(1.f, 0.f);
+	const RoutingSettings settings = shippedSettings(MovementScheme::AimRelative);
+	CHECK_FALSE(dInput::stickRouting::aimRelativeIdleHoldsLastAim(dpad.sticks, MovementScheme::AimRelative, false, true,
+		true, kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+	CHECK(bitIdentical(dInput::stickRouting::aimDirection(dpad, settings), referenceAim(dpad, settings)));
+
+	const StickSources rest{ glm::vec2(0.f, 0.f), glm::vec2(0.f, 0.f), glm::vec2(0.f, 0.f) };
+	CHECK_FALSE(dInput::stickRouting::aimRelativeIdleHoldsLastAim(rest, MovementScheme::AimRelative, false, false, true,
+		kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+	CHECK_FALSE(dInput::stickRouting::aimRelativeIdleHoldsLastAim(rest, MovementScheme::AimRelative, false, true, false,
+		kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+	for (const MovementScheme scheme : { MovementScheme::CameraRelative, MovementScheme::MoveRelativeAim,
+			 MovementScheme::AimRelativeSwapped })
+	{
+		CAPTURE(static_cast<int>(scheme));
+		CHECK_FALSE(dInput::stickRouting::aimRelativeIdleHoldsLastAim(rest, scheme, false, true, true, kMoveDeadzone,
+			kShippedAimDeadzone, kBackStopMaxMagnitude));
+	}
+}
+
+TEST_CASE("StickRouting: scheme 1: aim with the right stick, release both sticks, idle 1, 30 and 600 frames: the aim is held",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 aimRight(0.6f, -0.4f);
+	const glm::vec3 rightAim = stickAim(aimRight);
+	int runs = 0;
+	for (const int idleFrames : { 1, 30, 600 })
+		for (const glm::vec3& mouseAim : { glm::vec3(0.f, 0.f, 0.f), kMouseAim })
+			for (const AimRelativeFrame& resting : { AimRelativeFrame{ { 0.f, 0.f }, { 0.f, 0.f } },
+					 AimRelativeFrame{ { 0.1f, -0.05f }, { 0.1f, 0.1f } }, AimRelativeFrame{ { kMoveDeadzone, 0.f }, { 0.f, 0.f } } })
+			{
+				CAPTURE(idleFrames, glm::length(mouseAim), resting.left.x, resting.left.y, resting.right.x, resting.right.y);
+				std::vector<AimRelativeFrame> frames = { { { 0.f, 0.f }, aimRight }, { { 0.f, 0.f }, aimRight } };
+				for (int frame = 0; frame < idleFrames; ++frame)
+					frames.push_back(resting);
+				const AimHoldRun run = runAimRelativeFrames(frames, mouseAim);
+				REQUIRE(run.aims.size() == static_cast<std::size_t>(2 + idleFrames));
+				CHECK(bitIdentical(run.aims[0], rightAim));
+				CHECK(bitIdentical(run.aims[0], run.referenceAims[0]));
+				int notTheRightAim = 0;
+				for (const glm::vec3& aim : run.aims)
+					notTheRightAim += bitIdentical(aim, rightAim) ? 0 : 1;
+				CHECK(notTheRightAim == 0);
+				CHECK_FALSE(bitIdentical(run.referenceAims[2], rightAim));
+				CHECK(run.moveMismatches == 0);
+				++runs;
+			}
+	CHECK(runs == 3 * 2 * 3);
+}
+
+TEST_CASE("StickRouting: scheme 1: move with the left stick and release it: the aim holds the left stick's last direction",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 lastLeft(-0.2f, 0.7f);
+	std::vector<AimRelativeFrame> frames = { { { 0.6f, 0.3f }, { 0.f, 0.f } }, { lastLeft, { 0.f, 0.f } } };
+	for (int frame = 0; frame < 30; ++frame)
+		frames.push_back({ { 0.f, 0.f }, { 0.f, 0.f } });
+	const AimHoldRun run = runAimRelativeFrames(frames, kMouseAim);
+	CHECK(bitIdentical(run.aims[0], run.referenceAims[0]));
+	CHECK(bitIdentical(run.aims[1], run.referenceAims[1]));
+	CHECK(bitIdentical(run.aims[1], stickAim(lastLeft)));
+	for (std::size_t frame = 2; frame < run.aims.size(); ++frame)
+	{
+		CAPTURE(frame);
+		CHECK(bitIdentical(run.aims[frame], stickAim(lastLeft)));
+		CHECK(bitIdentical(run.referenceAims[frame], glm::normalize(kMouseAim)));
+	}
+	CHECK(run.moveMismatches == 0);
+}
+
+TEST_CASE("StickRouting: scheme 1: the right stick aims, and with it released the left stick moves and aims, as before",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 rest(0.f, 0.f);
+	const glm::vec2 right(0.f, -0.9f);
+	const glm::vec2 left(0.5f, 0.5f);
+	const AimHoldRun run = runAimRelativeFrames({ { { 0.7f, 0.f }, rest }, { rest, rest }, { rest, right },
+		{ left, right }, { left, rest }, { rest, rest } }, kMouseAim);
+	REQUIRE(run.aims.size() == 6u);
+	CHECK(bitIdentical(run.aims[1], run.aims[0]));
+	for (const std::size_t frame : { std::size_t(2), std::size_t(3) })
+	{
+		CAPTURE(frame);
+		CHECK(bitIdentical(run.aims[frame], stickAim(right)));
+		CHECK(bitIdentical(run.aims[frame], run.referenceAims[frame]));
+	}
+	CHECK(bitIdentical(run.aims[4], stickAim(left)));
+	CHECK(bitIdentical(run.aims[4], run.referenceAims[4]));
+	CHECK(bitIdentical(run.aims[5], stickAim(left)));
+	CHECK(run.moveMismatches == 0);
+}
+
+TEST_CASE("StickRouting: scheme 1 with look mode on aims where the camera faces, as before, and the hold keeps that aim after look mode ends",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const std::optional<glm::vec3> lookAim = dInput::stickRouting::cameraLookAim(MovementScheme::AimRelative, true,
+		kCameraForward);
+	REQUIRE(lookAim.has_value());
+	const glm::vec2 rest(0.f, 0.f);
+	const AimHoldRun run = runAimRelativeFrames({ { rest, { 0.6f, -0.4f } }, { rest, rest, true, true },
+		{ { 0.5f, 0.f }, rest, true, true }, { rest, { 0.f, 0.7f }, true, true }, { rest, rest, true, true },
+		{ rest, rest }, { rest, rest } }, kMouseAim);
+	REQUIRE(run.aims.size() == 7u);
+	for (std::size_t frame = 1; frame <= 4; ++frame)
+	{
+		CAPTURE(frame);
+		CHECK(bitIdentical(run.aims[frame], *lookAim));
+		CHECK(bitIdentical(run.aims[frame], run.referenceAims[frame]));
+	}
+	CHECK(bitIdentical(run.aims[5], *lookAim));
+	CHECK(bitIdentical(run.aims[6], *lookAim));
+	CHECK(run.moveMismatches == 0);
+}
+
+TEST_CASE("StickRouting: scheme 1 with the latch on keyboard and mouse aims with the mouse, as before, and before any aim the idle aim is the old fallback",
+	"[SimulatableBrawler][StickRouting][AimHold]")
+{
+	const glm::vec2 rest(0.f, 0.f);
+	const glm::vec2 aimRight(0.6f, -0.4f);
+	const AimHoldRun run = runAimRelativeFrames({ { rest, aimRight }, { rest, rest }, { rest, rest, false },
+		{ rest, rest, false, false, glm::vec2(0.f, -1.f) }, { rest, rest, false }, { { 0.3f, 0.f }, rest },
+		{ rest, rest } }, kMouseAim);
+	REQUIRE(run.aims.size() == 7u);
+	CHECK(bitIdentical(run.aims[1], stickAim(aimRight)));
+	for (std::size_t frame = 2; frame <= 4; ++frame)
+	{
+		CAPTURE(frame);
+		CHECK(bitIdentical(run.aims[frame], glm::normalize(kMouseAim)));
+		CHECK(bitIdentical(run.aims[frame], run.referenceAims[frame]));
+	}
+	CHECK(bitIdentical(run.aims[5], run.referenceAims[5]));
+	CHECK(bitIdentical(run.aims[6], stickAim(glm::vec2(0.3f, 0.f))));
+	CHECK(run.moveMismatches == 0);
+
+	for (const glm::vec3& mouseAim : { glm::vec3(0.f, 0.f, 0.f), kMouseAim })
+	{
+		CAPTURE(glm::length(mouseAim));
+		const RoutingSettings settings = shippedSettings(MovementScheme::AimRelative);
+		const DirectionSources firstIdle = gamepadSources(rest, rest, std::nullopt, mouseAim);
+		CHECK(dInput::stickRouting::aimRelativeIdleHoldsLastAim(firstIdle.sticks, MovementScheme::AimRelative, false, true,
+			true, kMoveDeadzone, kShippedAimDeadzone, kBackStopMaxMagnitude));
+		CHECK(bitIdentical(dInput::stickRouting::aimDirection(firstIdle, settings), referenceAim(firstIdle, settings)));
+
+		const RoutingSettings fallbackOff = shippedSettings(MovementScheme::AimRelative, false, false);
+		const DirectionSources idleWithFallbackOff = gamepadSources(rest, rest, kHeldAim, mouseAim);
+		CHECK(bitIdentical(dInput::stickRouting::aimDirection(idleWithFallbackOff, fallbackOff),
+			referenceAim(idleWithFallbackOff, fallbackOff)));
+	}
 }
 
 } // namespace stickRoutingTest
