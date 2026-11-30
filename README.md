@@ -44,7 +44,15 @@ Expected: **40 assertions in 20 test cases** from `og_brawler_tests.exe` (plus 2
 
 ```
 Source/OGBrawlerTests/   Catch2 test source (.cpp files + CMakeLists.txt)
+Source/OGBrawlerStdTests/Std/   the brawler's std traits on og-sim-host's Std host: a binary of its own
 ```
+
+`Source/OGBrawlerStdTests/` must not be compiled into the `Source/OGBrawlerTests/` binary. Its case specializes
+`SimulatableOwnerTraits<SimulatableBrawler>` with the Std host's channel, and `Source/OGBrawlerTests/` specializes it with mock
+owners; one program may hold only one. The `.ubtignore` in it keeps it out of the Unreal `OGBrawlerTests` module (which scans its
+folder recursively), and the `CMakeLists.txt` above globs `Source/OGBrawlerTests/` only. og-brawler-unreal builds it as the LLT
+target `OGBrawlerStdTests`, which needs og-sim-session, og-sim-host and og-net's `tests/` (`VirtualNetwork.h`) besides og-brawler.
+Its build and run commands are in og-brawler-unreal's `README.md` (Low-Level Test targets).
 
 The `CMakeLists.txt` expects the parent build to provide `og_brawler`, `og_simulation`, `Catch2`, and `glm::glm-header-only` targets — og-tests-cmake-runner supplies all of them.
 
