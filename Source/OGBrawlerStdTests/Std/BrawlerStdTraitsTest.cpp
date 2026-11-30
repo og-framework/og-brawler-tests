@@ -6,6 +6,8 @@
 #include "catch_amalgamated.hpp"
 
 #include "OGBrawler/BrawlerComposition.h"
+#include "OGBrawler/BrawlerRoster.h"
+#include "OGBrawler/BrawlerStdGame.h"
 #include "OGBrawler/CollisionCategoryConstants.h"
 #include "OGBrawler/SimulatableBrawler.h"
 #include "OGNet/Endpoint/EndpointConfig.h"
@@ -19,12 +21,18 @@
 #include "glm/gtc/matrix_transform.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -53,7 +61,7 @@ struct NetConfig
 
 struct GameTraits : Traits
 {
-	using Game      = Traits;
+	using Game      = BrawlerStdGame<EngineTraits>;
 	using NetConfig = brawlerStdTraitsTest::NetConfig;
 };
 
@@ -393,6 +401,809 @@ TEST_CASE("BrawlerStdTraits.AnAuthorityAndAClientStepAndRegisterABrawlerOverStdJ
 	CHECK(clientStanding.samples == kStandingSamples);
 	CHECK(clientStanding.minY >= kStandingMinY);
 	CHECK(clientStanding.maxY <= kStandingMaxY);
+}
+
+namespace brawlerStdGameTest
+{
+using StdGame    = BrawlerStdGame<brawlerStdTraitsTest::EngineTraits>;
+using StaticData = StdGame::StaticData;
+using brawlerRingout::SpawnSlotAllocator;
+
+class LogCapture
+{
+public:
+	LogCapture()
+		: m_previous(ogblog::g_sink)
+	{
+		ogblog::setGlobal([this](const char* line) { m_lines.emplace_back(line); });
+	}
+
+	~LogCapture() { ogblog::setGlobal(m_previous); }
+
+	LogCapture(const LogCapture&) = delete;
+	LogCapture& operator=(const LogCapture&) = delete;
+
+	std::uint32_t count(const std::string& text) const
+	{
+		std::uint32_t found = 0u;
+		for (const std::string& line : m_lines)
+			found += line.find(text) != std::string::npos ? 1u : 0u;
+		return found;
+	}
+
+	std::uint32_t exact(const std::string& text) const
+	{
+		std::uint32_t found = 0u;
+		for (const std::string& line : m_lines)
+			found += line == text ? 1u : 0u;
+		return found;
+	}
+
+private:
+	std::function<void(const char*)> m_previous;
+	std::vector<std::string>         m_lines;
+};
+
+inline std::unique_ptr<SimulatableBrawler> brawlerWithBody(std::uint32_t bodyId)
+{
+	auto brawler = std::make_unique<SimulatableBrawler>(brawlerStdTraitsTest::prototypeStaticData());
+	PhysicsRuntimeBindings& bindings =
+		brawler->editPhysicsComposite().edit<brawlerMovementSimulation::PhysicsDeclaration>().bindings;
+	bindings.ownBodyId    = BodyId{ bodyId };
+	bindings.parentBodyId = BodyId{ bodyId };
+	return brawler;
+}
+
+inline const brawlerMovementSimulation::InitialConditions& movementIC(const SimulatableBrawler& brawler)
+{
+	return brawler.getAllState().getState().get<brawlerMovementSimulation::InitialConditions>();
+}
+
+inline std::uint32_t spawnSlotIC(const SimulatableBrawler& brawler)
+{
+	return brawler.getAllState().getState().get<brawlerRingout::InitialConditions>().spawnSlot;
+}
+
+inline bool bitEqual(const glm::vec3& a, const glm::vec3& b)
+{
+	return std::bit_cast<std::uint32_t>(a.x) == std::bit_cast<std::uint32_t>(b.x)
+		&& std::bit_cast<std::uint32_t>(a.y) == std::bit_cast<std::uint32_t>(b.y)
+		&& std::bit_cast<std::uint32_t>(a.z) == std::bit_cast<std::uint32_t>(b.z);
+}
+
+inline bool bitEqual(const std::optional<glm::vec3>& a, const glm::vec3& b)
+{
+	return a.has_value() && bitEqual(*a, b);
+}
+
+inline std::vector<brawlerRingout::LevelSpawnPoint> threePlacements()
+{
+	return {
+		brawlerRingout::LevelSpawnPoint{ "b", glm::vec3(1.f, 2.f, 1.f) },
+		brawlerRingout::LevelSpawnPoint{ "a", glm::vec3(2.f, 2.f, 2.f) },
+		brawlerRingout::LevelSpawnPoint{ "low", glm::vec3(0.f, -4.5f, 0.f) },
+	};
+}
+} // namespace brawlerStdGameTest
+
+TEST_CASE("BrawlerStdGame.TheConfigsKillPlaneIsWrittenBeforeTheSeedReadsIt", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	const std::vector<brawlerRingout::LevelSpawnPoint> placement{ { "p", glm::vec3(0.f, -2.5f, 0.f) } };
+	const brawlerRingout::StaticData authored;
+
+	{
+		LogCapture log;
+		StdGame game(BrawlerStdGameConfig{ placement, -3.f });
+		StaticData staticData;
+		game.beforeWorldBuild(true, false, staticData);
+		game.afterSessionConfigured(true);
+		CHECK(staticData.m_ringoutStaticData.killPlaneHeight == -3.f);
+		CHECK(bitEqual(staticData.m_ringoutStaticData.spawnPoints[0], authored.spawnPoints[0]));
+		CHECK(log.count("REJECTED p at ") == 1u);
+		CHECK(log.count("1 placement(s) given, 1 rejected, 0 slot(s) filled, 8 left authored") == 1u);
+	}
+	{
+		LogCapture log;
+		StdGame game(BrawlerStdGameConfig{ placement, std::nullopt });
+		StaticData staticData;
+		game.beforeWorldBuild(true, false, staticData);
+		game.afterSessionConfigured(true);
+		CHECK(staticData.m_ringoutStaticData.killPlaneHeight == authored.killPlaneHeight);
+		CHECK(authored.killPlaneHeight == -5.f);
+		CHECK(bitEqual(staticData.m_ringoutStaticData.spawnPoints[0], glm::vec3(0.f, -2.5f, 0.f)));
+		CHECK(log.count("REJECTED") == 0u);
+		CHECK(log.count("1 placement(s) given, 0 rejected, 1 slot(s) filled, 7 left authored") == 1u);
+	}
+}
+
+TEST_CASE("BrawlerStdGame.TheAuthoritysBodiesCreatedStampsTakesASlotAndTeleportsToItsPoint", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(true, false, staticData);
+	const std::unique_ptr<SimulatableBrawler> first = brawlerWithBody(11u);
+	const std::unique_ptr<SimulatableBrawler> second = brawlerWithBody(12u);
+
+	game.afterBodiesCreated(*first, 1u, true);
+	game.afterBodiesCreated(*second, 2u, true);
+
+	const std::array<glm::vec3, brawlerRingout::kMaxSpawnPoints>& points = staticData.m_ringoutStaticData.spawnPoints;
+	CHECK(game.roster().spawnSlotOf(1u) == 0u);
+	CHECK(game.roster().spawnSlotOf(2u) == 1u);
+	CHECK(spawnSlotIC(*first) == 0u);
+	CHECK(spawnSlotIC(*second) == 1u);
+	CHECK(first->getCharacterBindings().capsuleBodyId.value == 11u);
+	CHECK(second->getCharacterBindings().capsuleBodyId.value == 12u);
+	CHECK(movementIC(*first).teleportPending == 1u);
+	CHECK(movementIC(*second).teleportPending == 1u);
+	CHECK_FALSE(bitEqual(points[0], points[1]));
+	CHECK(bitEqual(movementIC(*first).teleportPos, points[0]));
+	CHECK(bitEqual(movementIC(*second).teleportPos, points[1]));
+	CHECK(bitEqual(game.spawnPositionOf(1u), points[0]));
+	CHECK(bitEqual(game.spawnPositionOf(2u), points[1]));
+	CHECK(log.exact("tryRegister: ring-out spawnSlot=0 assigned to id=1") == 1u);
+	CHECK(log.exact("tryRegister: ring-out spawnSlot=1 assigned to id=2") == 1u);
+	CHECK(log.count("[Ringout.spawnSlot]") == 0u);
+}
+
+TEST_CASE("BrawlerStdGame.AClientsBodiesCreatedStampsTheBindingsOnly", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(false, false, staticData);
+	const std::unique_ptr<SimulatableBrawler> brawler = brawlerWithBody(7u);
+
+	game.afterBodiesCreated(*brawler, 1u, false);
+
+	CHECK(brawler->getCharacterBindings().capsuleBodyId.value == 7u);
+	CHECK(movementIC(*brawler).teleportPending == 0u);
+	CHECK(spawnSlotIC(*brawler) == 0u);
+	CHECK(game.roster().spawnSlotOf(1u) == SpawnSlotAllocator::kNoFreeSlot);
+	CHECK_FALSE(game.spawnPositionOf(1u).has_value());
+	CHECK(log.count("tryRegister:") == 0u);
+}
+
+TEST_CASE("BrawlerStdGame.TheNinthAuthorityBrawlerHoldsNoSlotAndGetsNoTeleport", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(true, false, staticData);
+	std::vector<std::unique_ptr<SimulatableBrawler>> brawlers;
+	for (std::uint32_t id = 1u; id <= 9u; ++id)
+	{
+		brawlers.push_back(brawlerWithBody(id));
+		game.afterBodiesCreated(*brawlers.back(), id, true);
+	}
+
+	const SimulatableBrawler& ninth = *brawlers[8];
+	CHECK(spawnSlotIC(ninth) == 8u);
+	CHECK(game.roster().spawnSlotOf(9u) == SpawnSlotAllocator::kNoFreeSlot);
+	CHECK(movementIC(ninth).teleportPending == 0u);
+	CHECK_FALSE(game.spawnPositionOf(9u).has_value());
+	CHECK(movementIC(*brawlers[7]).teleportPending == 1u);
+	CHECK(log.exact("tryRegister: ring-out spawnSlot=8 assigned to id=9") == 1u);
+	CHECK(log.exact("[Warning][Ringout.spawnSlot] id=9 holds no spawn slot (8)") == 1u);
+	CHECK(log.count("[Ringout.spawnSlot]") == 1u);
+}
+
+TEST_CASE("BrawlerStdGame.ANoSlotBrawlerWithAPlacementStillTeleportsToIt", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(true, false, staticData);
+	const glm::vec3 q(7.25f, 3.5f, -11.75f);
+	std::vector<std::unique_ptr<SimulatableBrawler>> brawlers;
+	for (std::uint32_t id = 1u; id <= 8u; ++id)
+	{
+		brawlers.push_back(brawlerWithBody(id));
+		game.afterBodiesCreated(*brawlers.back(), id, true);
+	}
+	REQUIRE(game.roster().spawnSlotOf(8u) == 7u);
+	game.placeAt(9u, q);
+	brawlers.push_back(brawlerWithBody(9u));
+	game.afterBodiesCreated(*brawlers.back(), 9u, true);
+
+	const SimulatableBrawler& ninth = *brawlers[8];
+	CHECK(spawnSlotIC(ninth) == 8u);
+	CHECK(game.roster().spawnSlotOf(9u) == SpawnSlotAllocator::kNoFreeSlot);
+	CHECK(movementIC(ninth).teleportPending == 1u);
+	CHECK(bitEqual(movementIC(ninth).teleportPos, q));
+	CHECK(bitEqual(game.spawnPositionOf(9u), q));
+	CHECK(log.exact("[Warning][Ringout.spawnSlot] id=9 holds no spawn slot (8)") == 1u);
+	CHECK(log.count("[Ringout.spawnSlot]") == 1u);
+}
+
+TEST_CASE("BrawlerStdGame.UnregisterFreesTheSlotAndThePreDietCapWarnsPerCharacterAboveFour", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	{
+		StdGame game;
+		StaticData staticData;
+		game.beforeWorldBuild(true, false, staticData);
+		const std::unique_ptr<SimulatableBrawler> first = brawlerWithBody(1u);
+		const std::unique_ptr<SimulatableBrawler> second = brawlerWithBody(2u);
+		const std::unique_ptr<SimulatableBrawler> third = brawlerWithBody(3u);
+		game.afterBodiesCreated(*first, 1u, true);
+		game.afterBodiesCreated(*second, 2u, true);
+		REQUIRE(game.roster().spawnSlotOf(1u) == 0u);
+
+		game.onUnregistered(1u);
+		game.afterBodiesCreated(*third, 3u, true);
+
+		CHECK(game.roster().spawnSlotOf(1u) == SpawnSlotAllocator::kNoFreeSlot);
+		CHECK(game.roster().spawnSlotOf(3u) == 0u);
+		CHECK(spawnSlotIC(*third) == 0u);
+		CHECK(bitEqual(movementIC(*third).teleportPos, staticData.m_ringoutStaticData.spawnPoints[0]));
+	}
+	{
+		LogCapture log;
+		StdGame game;
+		StaticData staticData;
+		game.beforeWorldBuild(true, false, staticData);
+		for (std::uint32_t id = 1u; id <= 4u; ++id)
+			game.afterRegistered(id, true);
+		CHECK(log.count("[PreDietCap]") == 0u);
+
+		game.afterRegistered(5u, true);
+		CHECK(log.count("[PreDietCap] character 5 exceeds pre-diet cap 4") == 1u);
+		CHECK(log.exact("[Warning][PreDietCap] character 5 exceeds pre-diet cap 4 - input-loss margins unsafe (T44/T38 sec. 16); "
+						"land item 40") == 1u);
+
+		game.afterRegistered(6u, true);
+		CHECK(log.count("[PreDietCap] character 6 exceeds pre-diet cap 4") == 1u);
+		CHECK(log.count("[PreDietCap]") == 2u);
+	}
+}
+
+TEST_CASE("BrawlerStdGame.PlaceAtReplacesTheSlotsPointAndUnregisterErasesIt", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(true, false, staticData);
+	const std::array<glm::vec3, brawlerRingout::kMaxSpawnPoints>& points = staticData.m_ringoutStaticData.spawnPoints;
+	const glm::vec3 q(5.5f, 3.f, -6.25f);
+	const glm::vec3 r(9.f, 4.f, 9.f);
+	const std::unique_ptr<SimulatableBrawler> first = brawlerWithBody(1u);
+	const std::unique_ptr<SimulatableBrawler> second = brawlerWithBody(2u);
+	const std::unique_ptr<SimulatableBrawler> seventh = brawlerWithBody(7u);
+
+	game.placeAt(2u, glm::vec3(-4.f, 2.5f, 8.f));
+	game.placeAt(2u, q);
+	game.afterBodiesCreated(*first, 1u, true);
+	game.afterBodiesCreated(*second, 2u, true);
+
+	CHECK(game.roster().spawnSlotOf(2u) == 1u);
+	CHECK(spawnSlotIC(*second) == 1u);
+	CHECK(movementIC(*second).teleportPending == 1u);
+	CHECK(bitEqual(movementIC(*second).teleportPos, q));
+	CHECK(bitEqual(game.spawnPositionOf(2u), q));
+	CHECK(bitEqual(movementIC(*first).teleportPos, points[0]));
+	CHECK(bitEqual(game.spawnPositionOf(1u), points[0]));
+
+	game.placeAt(7u, r);
+	game.onUnregistered(7u);
+	game.afterBodiesCreated(*seventh, 7u, true);
+
+	CHECK(game.roster().spawnSlotOf(7u) == 2u);
+	CHECK(bitEqual(movementIC(*seventh).teleportPos, points[2]));
+	CHECK_FALSE(bitEqual(movementIC(*seventh).teleportPos, r));
+	CHECK(bitEqual(game.spawnPositionOf(7u), points[2]));
+}
+
+TEST_CASE("BrawlerStdGame.SpawnPositionOfIsTheTeleportWrittenUntilUnregistered", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(true, false, staticData);
+	const std::unique_ptr<SimulatableBrawler> brawler = brawlerWithBody(1u);
+	REQUIRE_FALSE(game.spawnPositionOf(1u).has_value());
+
+	game.afterBodiesCreated(*brawler, 1u, true);
+	REQUIRE(movementIC(*brawler).teleportPending == 1u);
+	CHECK(bitEqual(game.spawnPositionOf(1u), movementIC(*brawler).teleportPos));
+
+	game.onUnregistered(1u);
+	CHECK_FALSE(game.spawnPositionOf(1u).has_value());
+}
+
+TEST_CASE("BrawlerStdGame.AfterSessionConfiguredLogsTheSeed", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game(BrawlerStdGameConfig{ threePlacements(), std::nullopt });
+	StaticData staticData;
+	game.beforeWorldBuild(true, false, staticData);
+	game.afterSessionConfigured(true);
+
+	CHECK(log.exact("[Warning][Ringout.spawnPoints] seeded from the host: 3 placement(s) given, 1 rejected, 2 slot(s) filled, "
+					"6 left authored (isAuthority=1)") == 1u);
+	CHECK(log.count("[Warning][Ringout.spawnPoints] REJECTED low at (0.0000, -4.5000, 0.0000), height -4.5000 m") == 1u);
+	CHECK(log.count("REJECTED") == 1u);
+	CHECK(log.exact("[Warning][Ringout.spawnPoints]   slot 0 -> (2.0000, 2.0000, 2.0000) [level]") == 1u);
+	CHECK(log.exact("[Warning][Ringout.spawnPoints]   slot 1 -> (1.0000, 2.0000, 1.0000) [level]") == 1u);
+	CHECK(log.exact("[Warning][Ringout.spawnPoints]   slot 2 -> (2.0000, 2.0000, 2.0000) [authored]") == 1u);
+	CHECK(log.count("[authored]") == 6u);
+	CHECK(log.count("[Warning][Ringout.spawnPoints]   slot ") == 8u);
+}
+
+TEST_CASE("BrawlerStdGame.TheGameIsConstructibleBothWaysAndCarriesTheParkSnap", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using brawlerStdGameTest::StdGame;
+
+	STATIC_REQUIRE(StdGame::kParkSnap == 500.f);
+	STATIC_REQUIRE(std::is_default_constructible_v<StdGame>);
+	STATIC_REQUIRE(std::is_constructible_v<StdGame, BrawlerStdGameConfig>);
+	STATIC_REQUIRE(std::is_base_of_v<BrawlerStdTraits<brawlerStdTraitsTest::EngineTraits>, StdGame>);
+}
+
+namespace brawlerStdSessionTest
+{
+using brawlerStdTraitsTest::GameTraits;
+using brawlerStdTraitsTest::PeerLog;
+
+struct Seed
+{
+	std::uint32_t simId = 0u;
+	glm::vec3     position{ 0.f };
+};
+
+class RecordingPoseTable : public ogsimhoststd::PoseTable
+{
+public:
+	void seed(std::uint32_t simId, const glm::vec3& position)
+	{
+		{
+			const std::lock_guard<std::mutex> lock(m_seedMutex);
+			m_seeds.push_back(Seed{ simId, position });
+		}
+		ogsimhoststd::PoseTable::seed(simId, position);
+	}
+
+	std::vector<Seed> seeds() const
+	{
+		const std::lock_guard<std::mutex> lock(m_seedMutex);
+		return m_seeds;
+	}
+
+private:
+	mutable std::mutex m_seedMutex;
+	std::vector<Seed>  m_seeds;
+};
+
+static_assert(TickDriverRenderSink<RecordingPoseTable>, "the recording pose table is still a render sink");
+
+using SessionPeer   = ogsimhoststd::StdSessionHost<GameTraits, RecordingPoseTable>;
+using SessionEntity = SessionPeer::Entity;
+
+constexpr std::uint8_t  kClientAHostIndex  = 10u;
+constexpr std::uint8_t  kClientBHostIndex  = 11u;
+constexpr std::uint8_t  kClientCHostIndex  = 12u;
+constexpr std::uint32_t kMaxSimId          = 4u;
+constexpr std::uint32_t kStandingFrames    = 150u;
+constexpr int           kStages            = 3;
+constexpr float         kAuthorityPoseBound = 1e-4f;
+constexpr float         kClientPoseBound    = 1e-3f;
+const glm::vec3         kSpawn00(3.f, 2.f, -3.f);
+const glm::vec3         kSpawn01(-3.f, 2.f, 3.f);
+
+inline BrawlerStdGameConfig spawnConfig()
+{
+	return BrawlerStdGameConfig{
+		{
+			brawlerRingout::LevelSpawnPoint{ "spawn_00", kSpawn00 },
+			brawlerRingout::LevelSpawnPoint{ "spawn_01", kSpawn01 },
+			brawlerRingout::LevelSpawnPoint{ "spawn_02", glm::vec3(0.f, -4.5f, 0.f) },
+		},
+		std::nullopt,
+	};
+}
+
+struct SessionPeerState
+{
+	PeerLog                                  log;
+	std::uint32_t                            ownId = 0u;
+	std::atomic<bool>                        up{ false };
+	std::atomic<bool>                        ownRegistered{ false };
+	std::atomic<bool>                        leave{ false };
+	std::atomic<std::uint32_t>               registeredMask{ 0u };
+	std::atomic<std::uint32_t>               frames{ 0u };
+	std::atomic<int>                         captureRequest{ 0 };
+	std::atomic<int>                         captured{ 0 };
+	std::map<std::uint32_t, glm::vec3>       poses[kStages];
+	std::map<std::uint32_t, std::uint32_t>   slots[kStages];
+	std::atomic<bool>                        sawTheLeave{ false };
+	std::uint32_t                            slotAtTheLeave = 0u;
+	bool                                     seeded = false;
+	std::vector<Seed>                        seeds;
+	std::uint32_t                            refusals = 0u;
+};
+
+struct SessionRun
+{
+	ognet::test::VirtualNetwork network{ ognet::test::NetworkMode::Steady };
+	SessionPeerState            authority;
+	SessionPeerState            clientA;
+	SessionPeerState            clientB;
+	SessionPeerState            clientC;
+	std::atomic<bool>           stop{ false };
+	std::atomic<int>            clientsRunning{ 0 };
+};
+
+inline std::uint32_t bitOf(std::uint32_t simId)
+{
+	return 1u << simId;
+}
+
+inline void serviceFrame(SessionPeer& peer, SessionPeerState& state)
+{
+	std::uint32_t mask = 0u;
+	for (std::uint32_t simId = 1u; simId <= kMaxSimId; ++simId)
+		mask |= peer.registered(simId) ? bitOf(simId) : 0u;
+	state.registeredMask.store(mask);
+	const int request = state.captureRequest.load();
+	if (request > state.captured.load())
+	{
+		const std::map<std::uint32_t, ogsimhoststd::Pose> poses = peer.renderSink().poses();
+		for (const auto& [simId, pose] : poses)
+		{
+			if (pose.applied)
+				state.poses[request][simId] = pose.position;
+		}
+		for (std::uint32_t simId = 1u; simId <= kMaxSimId; ++simId)
+			state.slots[request][simId] = peer.game().roster().spawnSlotOf(simId);
+		state.seeded = peer.game().roster().seeded();
+		state.captured.store(request);
+	}
+	++state.frames;
+}
+
+constexpr double kSessionGiveUpSeconds = 120.0;
+
+template <typename DoneF>
+bool frameSessionUntil(SessionPeer& peer, SessionPeerState& state, DoneF&& done)
+{
+	const double giveUp = ogsimhoststd::monotonicSeconds() + kSessionGiveUpSeconds;
+	double last = ogsimhoststd::monotonicSeconds();
+	while (!done())
+	{
+		if (ogsimhoststd::monotonicSeconds() > giveUp)
+			return false;
+		std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kFrameSeconds));
+		const double now = ogsimhoststd::monotonicSeconds();
+		peer.frame(now - last);
+		last = now;
+		serviceFrame(peer, state);
+	}
+	return true;
+}
+
+inline void runSessionAuthority(SessionRun& run)
+{
+	SessionPeerState& state = run.authority;
+	const ogsimhoststd::PeerScope scope(state.log.context);
+	SessionPeer peer(run.network.addHost(brawlerStdTraitsTest::kServerHostIndex),
+		brawlerStdTraitsTest::endpointConfig(ognet::Role::Server), spawnConfig());
+	peer.open(std::nullopt);
+	peer.startSession(brawlerStdTraitsTest::MapConfig{}, brawlerStdTraitsTest::floorWorld());
+	state.up.store(true);
+	bool knew1 = false;
+	frameSessionUntil(peer, state, [&]
+	{
+		peer.admitConnections(&brawlerStdTraitsTest::prototypeOf, [](const ogsimhoststd::ConnectionChange&) {});
+		knew1 = knew1 || peer.known(1u);
+		if (knew1 && !peer.known(1u) && !state.sawTheLeave.load())
+		{
+			state.slotAtTheLeave = peer.game().roster().spawnSlotOf(1u);
+			state.sawTheLeave.store(true);
+		}
+		return run.stop.load() && run.clientsRunning.load() == 0;
+	});
+	state.seeds = peer.renderSink().seeds();
+	state.refusals = peer.refusals();
+	peer.close();
+	peer.stopSession();
+}
+
+inline void runSessionClient(SessionRun& run, SessionPeerState& state, std::uint8_t hostIndex)
+{
+	const ogsimhoststd::PeerScope scope(state.log.context);
+	SessionPeer peer(run.network.addHost(hostIndex), brawlerStdTraitsTest::endpointConfig(ognet::Role::Client), spawnConfig());
+	peer.open(ognet::test::virtualHostAddress(brawlerStdTraitsTest::kServerHostIndex, brawlerStdTraitsTest::kServerPort));
+	std::optional<std::uint32_t> ownId;
+	const bool joined = frameSessionUntil(peer, state, [&]
+	{
+		for (const ogsimnet::RosterEntry& entry : peer.lanes().client()->roster().entries())
+		{
+			if (entry.isLocal())
+				ownId = entry.simId;
+		}
+		return ownId.has_value() && peer.lanes().client()->heldClockSample().has_value();
+	});
+	if (joined)
+	{
+		state.ownId = *ownId;
+		peer.startSession(brawlerStdTraitsTest::MapConfig{}, brawlerStdTraitsTest::floorWorld());
+		peer.addEntity(SessionEntity{ state.ownId, kInvalidSimConnection, true, brawlerStdTraitsTest::prototypeOf(state.ownId),
+			peer.mailboxProvider(state.ownId) });
+		state.up.store(true);
+		frameSessionUntil(peer, state, [&]
+		{
+			for (std::uint32_t simId = 1u; simId <= kMaxSimId; ++simId)
+			{
+				if (simId != state.ownId && !peer.known(simId) && peer.runtime().bindStep(simId, false) == ogsimnet::BindStep::Ready)
+					peer.addEntity(SessionEntity{ simId, kInvalidSimConnection, false, brawlerStdTraitsTest::prototypeOf(simId), {} });
+			}
+			state.ownRegistered.store(state.ownRegistered.load() || peer.registered(state.ownId));
+			return state.leave.load() || run.stop.load();
+		});
+		state.seeds = peer.renderSink().seeds();
+	}
+	state.refusals = peer.refusals();
+	peer.close();
+	peer.stopSession();
+	--run.clientsRunning;
+}
+
+template <typename PredicateF>
+bool waitUntil(PredicateF&& predicate)
+{
+	const double giveUp = ogsimhoststd::monotonicSeconds() + 60.0;
+	while (!predicate())
+	{
+		if (ogsimhoststd::monotonicSeconds() > giveUp)
+			return false;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	return true;
+}
+
+inline bool captureStanding(int stage, std::uint32_t wanted, std::initializer_list<SessionPeerState*> peers)
+{
+	const bool registered = waitUntil([&]
+	{
+		for (const SessionPeerState* const peer : peers)
+		{
+			if ((peer->registeredMask.load() & wanted) != wanted)
+				return false;
+		}
+		return true;
+	});
+	std::vector<std::uint32_t> startFrames;
+	for (const SessionPeerState* const peer : peers)
+		startFrames.push_back(peer->frames.load());
+	const bool stood = waitUntil([&]
+	{
+		std::size_t index = 0u;
+		for (const SessionPeerState* const peer : peers)
+		{
+			if (peer->frames.load() < startFrames[index++] + kStandingFrames)
+				return false;
+		}
+		return true;
+	});
+	for (SessionPeerState* const peer : peers)
+		peer->captureRequest.store(stage);
+	const bool captured = waitUntil([&]
+	{
+		for (const SessionPeerState* const peer : peers)
+		{
+			if (peer->captured.load() < stage)
+				return false;
+		}
+		return true;
+	});
+	return registered && stood && captured;
+}
+
+struct Deviation
+{
+	float max = 0.f;
+	bool  present = true;
+};
+
+inline void measure(Deviation& deviation, const std::map<std::uint32_t, glm::vec3>& poses, std::uint32_t simId, const glm::vec3& spawn)
+{
+	const auto pose = poses.find(simId);
+	if (pose == poses.end())
+	{
+		deviation.present = false;
+		return;
+	}
+	deviation.max = std::max(deviation.max, std::max(std::fabs(pose->second.x - spawn.x), std::fabs(pose->second.z - spawn.z)));
+}
+
+inline std::uint32_t slotOf(const SessionPeerState& state, int stage, std::uint32_t simId)
+{
+	const auto slot = state.slots[stage].find(simId);
+	return slot != state.slots[stage].end() ? slot->second : brawlerRingout::SpawnSlotAllocator::kNoFreeSlot + 1u;
+}
+
+inline glm::vec3 poseOf(const std::map<std::uint32_t, glm::vec3>& poses, std::uint32_t simId)
+{
+	const auto pose = poses.find(simId);
+	return pose != poses.end() ? pose->second : glm::vec3(std::numeric_limits<float>::quiet_NaN());
+}
+
+inline std::uint32_t exactLines(const PeerLog& log, const std::string& text)
+{
+	std::uint32_t count = 0u;
+	for (const std::string& line : log.lines())
+		count += line == text ? 1u : 0u;
+	return count;
+}
+
+inline std::uint32_t linesContaining(const PeerLog& log, const std::string& text)
+{
+	std::uint32_t count = 0u;
+	for (const std::string& line : log.lines())
+		count += line.find(text) != std::string::npos ? 1u : 0u;
+	return count;
+}
+
+inline bool seededAt(const std::vector<Seed>& seeds, std::uint32_t simId, const glm::vec3& position)
+{
+	std::uint32_t found = 0u;
+	for (const Seed& seed : seeds)
+	{
+		if (seed.simId == simId)
+			found += brawlerStdGameTest::bitEqual(seed.position, position) ? 1u : 100u;
+	}
+	return found == 1u;
+}
+
+inline std::uint32_t seedsOffTheOrigin(const std::vector<Seed>& seeds)
+{
+	std::uint32_t off = 0u;
+	for (const Seed& seed : seeds)
+		off += brawlerStdGameTest::bitEqual(seed.position, glm::vec3(0.f)) ? 0u : 1u;
+	return off;
+}
+
+inline std::string seedsText(const std::vector<Seed>& seeds)
+{
+	std::string text;
+	for (const Seed& seed : seeds)
+	{
+		text += (text.empty() ? "" : ", ") + std::to_string(seed.simId) + "@(" + std::to_string(seed.position.x) + ", "
+			+ std::to_string(seed.position.y) + ", " + std::to_string(seed.position.z) + ")";
+	}
+	return text;
+}
+} // namespace brawlerStdSessionTest
+
+TEST_CASE("BrawlerStdGame.TheStdPortsPresentControlsAreTheDefaultsWithTheBrawlersParkSnap", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdTraitsTest;
+
+	ognet::test::VirtualNetwork network{ ognet::test::NetworkMode::Steady };
+	PeerLog log;
+	const ogsimhoststd::PeerScope scope(log.context);
+	Peer peer(network.addHost(kServerHostIndex), endpointConfig(ognet::Role::Server));
+	const PresentControls controls = peer.core().port().presentControls();
+	const PresentControls defaults{};
+	CHECK(std::bit_cast<std::uint32_t>(controls.delaySteps) == std::bit_cast<std::uint32_t>(defaults.delaySteps));
+	CHECK(controls.newestOnly == defaults.newestOnly);
+	CHECK(std::bit_cast<std::uint32_t>(controls.correctionSeconds) == std::bit_cast<std::uint32_t>(defaults.correctionSeconds));
+	CHECK(std::bit_cast<std::uint32_t>(controls.maxCorrection) == std::bit_cast<std::uint32_t>(defaults.maxCorrection));
+	CHECK(std::bit_cast<std::uint32_t>(controls.desyncSeconds) == std::bit_cast<std::uint32_t>(defaults.desyncSeconds));
+	CHECK(controls.traceFrames == defaults.traceFrames);
+	CHECK(controls.parkSnap == 500.f);
+	CHECK(std::bit_cast<std::uint32_t>(controls.parkSnap) == std::bit_cast<std::uint32_t>(GameTraits::Game::kParkSnap));
+}
+
+TEST_CASE("BrawlerStdGame.ClientsJoinAtTheirSpawnSlotsAndALeaversSlotGoesToTheNextJoiner", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdSessionTest;
+
+	SessionRun run;
+	run.clientsRunning.store(3);
+	std::thread authority([&] { runSessionAuthority(run); });
+	const bool authorityUp = waitUntil([&] { return run.authority.up.load(); });
+	std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kWarmupSeconds));
+	std::thread clientA([&] { runSessionClient(run, run.clientA, kClientAHostIndex); });
+	const bool aRegistered = waitUntil([&] { return run.clientA.ownRegistered.load(); });
+	std::thread clientB([&] { runSessionClient(run, run.clientB, kClientBHostIndex); });
+	const bool standing1 = captureStanding(1, bitOf(1u) | bitOf(2u), { &run.authority, &run.clientA, &run.clientB });
+	run.clientA.leave.store(true);
+	clientA.join();
+	const bool sawTheLeave = waitUntil([&] { return run.authority.sawTheLeave.load(); });
+	std::thread clientC([&] { runSessionClient(run, run.clientC, kClientCHostIndex); });
+	const bool standing2 = captureStanding(2, bitOf(2u) | bitOf(3u), { &run.authority, &run.clientB, &run.clientC });
+	run.stop.store(true);
+	clientB.join();
+	clientC.join();
+	authority.join();
+
+	const SessionPeerState& auth = run.authority;
+	Deviation authorityDeviation;
+	measure(authorityDeviation, auth.poses[1], 1u, kSpawn00);
+	measure(authorityDeviation, auth.poses[1], 2u, kSpawn01);
+	measure(authorityDeviation, auth.poses[2], 3u, kSpawn00);
+	Deviation clientDeviation;
+	for (const SessionPeerState* const client : { &run.clientA, &run.clientB })
+	{
+		measure(clientDeviation, client->poses[1], 1u, kSpawn00);
+		measure(clientDeviation, client->poses[1], 2u, kSpawn01);
+	}
+	for (const SessionPeerState* const client : { &run.clientB, &run.clientC })
+		measure(clientDeviation, client->poses[2], 3u, kSpawn00);
+	const glm::vec3 authority1 = poseOf(auth.poses[1], 1u);
+	const glm::vec3 authority2 = poseOf(auth.poses[1], 2u);
+	const glm::vec3 authority3 = poseOf(auth.poses[2], 3u);
+	INFO("ids A " << run.clientA.ownId << ", B " << run.clientB.ownId << ", C " << run.clientC.ownId << "; A registered "
+		<< aRegistered << ", standing " << standing1 << "/" << standing2 << ", saw the leave " << sawTheLeave);
+	INFO("authority poses: id 1 (" << authority1.x << ", " << authority1.z << "), id 2 (" << authority2.x << ", " << authority2.z
+		<< "), id 3 (" << authority3.x << ", " << authority3.z << "); slots " << slotOf(auth, 1, 1u) << ", "
+		<< slotOf(auth, 1, 2u) << ", at the leave " << auth.slotAtTheLeave << ", id 3 " << slotOf(auth, 2, 3u));
+	INFO("seeds: authority [" << seedsText(auth.seeds) << "], A [" << seedsText(run.clientA.seeds) << "], B ["
+		<< seedsText(run.clientB.seeds) << "], C [" << seedsText(run.clientC.seeds) << "]");
+	WARN("[BrawlerStdSession.Poses] max |dx|, |dz| from the spawn point: authority " << authorityDeviation.max << " m, clients "
+		<< clientDeviation.max << " m");
+
+	REQUIRE(authorityUp);
+	REQUIRE(standing1);
+	REQUIRE(sawTheLeave);
+	REQUIRE(standing2);
+	CHECK(run.clientA.ownId == 1u);
+	CHECK(run.clientB.ownId == 2u);
+	CHECK(run.clientC.ownId == 3u);
+	CHECK(auth.refusals + run.clientA.refusals + run.clientB.refusals + run.clientC.refusals == 0u);
+
+	CHECK(slotOf(auth, 1, 1u) == 0u);
+	CHECK(slotOf(auth, 1, 2u) == 1u);
+	CHECK(exactLines(auth.log, "tryRegister: ring-out spawnSlot=0 assigned to id=1") == 1u);
+	CHECK(exactLines(auth.log, "tryRegister: ring-out spawnSlot=1 assigned to id=2") == 1u);
+	CHECK(authorityDeviation.present);
+	CHECK(clientDeviation.present);
+	CHECK(authorityDeviation.max <= kAuthorityPoseBound);
+	CHECK(clientDeviation.max <= kClientPoseBound);
+
+	CHECK(auth.slotAtTheLeave == brawlerRingout::SpawnSlotAllocator::kNoFreeSlot);
+	CHECK(slotOf(auth, 2, 1u) == brawlerRingout::SpawnSlotAllocator::kNoFreeSlot);
+	CHECK(slotOf(auth, 2, 3u) == 0u);
+	CHECK(exactLines(auth.log, "tryRegister: ring-out spawnSlot=0 assigned to id=3") == 1u);
+	CHECK(linesContaining(auth.log, "tryRegister: ring-out spawnSlot=") == 3u);
+
+	const std::string clientSeedLine = "[Warning][Ringout.spawnPoints] seeded from the host: 3 placement(s) given, 1 rejected, 2 slot(s) "
+		"filled, 6 left authored (isAuthority=0)";
+	for (const SessionPeerState* const client : { &run.clientA, &run.clientB, &run.clientC })
+	{
+		CHECK(client->seeded);
+		CHECK(exactLines(client->log, clientSeedLine) == 1u);
+	}
+	CHECK(auth.seeded);
+	CHECK(exactLines(auth.log, "[Warning][Ringout.spawnPoints] seeded from the host: 3 placement(s) given, 1 rejected, 2 slot(s) "
+		"filled, 6 left authored (isAuthority=1)") == 1u);
+
+	CHECK(seededAt(auth.seeds, 1u, kSpawn00));
+	CHECK(seededAt(auth.seeds, 2u, kSpawn01));
+	CHECK(seededAt(auth.seeds, 3u, kSpawn00));
+	CHECK(auth.seeds.size() == 3u);
+	for (const SessionPeerState* const client : { &run.clientA, &run.clientB, &run.clientC })
+	{
+		CHECK(!client->seeds.empty());
+		CHECK(seedsOffTheOrigin(client->seeds) == 0u);
+	}
 }
 
 #endif // WITH_LOW_LEVEL_TESTS
