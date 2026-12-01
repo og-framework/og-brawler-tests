@@ -284,12 +284,13 @@ inline void runAuthority(Run& run)
 {
 	const ogsimhoststd::PeerScope scope(run.authorityLog.context);
 	Peer peer(run.network.addHost(kServerHostIndex), endpointConfig(ognet::Role::Server));
-	peer.open(std::nullopt);
+	if (!peer.open(std::nullopt))
+		return;
 	peer.startSession(MapConfig{}, floorWorld());
 	run.authorityUp.store(true);
 	run.authorityFramed = frameUntil(peer, [&]
 	{
-		peer.admitConnections(&prototypeOf, [](const ogsimhoststd::ConnectionChange&) {});
+		peer.admitConnections([](const ogsimhoststd::ConnectionChange&) {});
 		run.authority.registered = run.authority.registered || peer.registered(1u);
 		if (peer.registered(1u))
 			run.authority.samples.push_back(sampleOf(peer, 1u));
@@ -304,7 +305,8 @@ inline void runClient(Run& run)
 {
 	const ogsimhoststd::PeerScope scope(run.clientLog.context);
 	Peer peer(run.network.addHost(kClientHostIndex), endpointConfig(ognet::Role::Client));
-	peer.open(ognet::test::virtualHostAddress(kServerHostIndex, kServerPort));
+	if (!peer.open(ognet::test::virtualHostAddress(kServerHostIndex, kServerPort)))
+		return;
 	const auto ownEntry = [&]() -> const ogsimnet::RosterEntry*
 	{
 		for (const ogsimnet::RosterEntry& entry : peer.lanes().client()->roster().entries())
@@ -903,13 +905,14 @@ inline void runSessionAuthority(SessionRun& run)
 	const ogsimhoststd::PeerScope scope(state.log.context);
 	SessionPeer peer(run.network.addHost(brawlerStdTraitsTest::kServerHostIndex),
 		brawlerStdTraitsTest::endpointConfig(ognet::Role::Server), spawnConfig());
-	peer.open(std::nullopt);
+	if (!peer.open(std::nullopt))
+		return;
 	peer.startSession(brawlerStdTraitsTest::MapConfig{}, brawlerStdTraitsTest::floorWorld());
 	state.up.store(true);
 	bool knew1 = false;
 	frameSessionUntil(peer, state, [&]
 	{
-		peer.admitConnections(&brawlerStdTraitsTest::prototypeOf, [](const ogsimhoststd::ConnectionChange&) {});
+		peer.admitConnections([](const ogsimhoststd::ConnectionChange&) {});
 		knew1 = knew1 || peer.known(1u);
 		if (knew1 && !peer.known(1u) && !state.sawTheLeave.load())
 		{
@@ -928,7 +931,8 @@ inline void runSessionClient(SessionRun& run, SessionPeerState& state, std::uint
 {
 	const ogsimhoststd::PeerScope scope(state.log.context);
 	SessionPeer peer(run.network.addHost(hostIndex), brawlerStdTraitsTest::endpointConfig(ognet::Role::Client), spawnConfig());
-	peer.open(ognet::test::virtualHostAddress(brawlerStdTraitsTest::kServerHostIndex, brawlerStdTraitsTest::kServerPort));
+	if (!peer.open(ognet::test::virtualHostAddress(brawlerStdTraitsTest::kServerHostIndex, brawlerStdTraitsTest::kServerPort)))
+		return;
 	std::optional<std::uint32_t> ownId;
 	const bool joined = frameSessionUntil(peer, state, [&]
 	{
@@ -1204,6 +1208,171 @@ TEST_CASE("BrawlerStdGame.ClientsJoinAtTheirSpawnSlotsAndALeaversSlotGoesToTheNe
 		CHECK(!client->seeds.empty());
 		CHECK(seedsOffTheOrigin(client->seeds) == 0u);
 	}
+}
+
+
+namespace brawlerStdJoinerTest
+{
+using brawlerStdSessionTest::SessionPeer;
+using brawlerStdSessionTest::SessionEntity;
+
+constexpr float         kJoinerBound          = 2.f;
+constexpr std::uint32_t kPrimaryStandFrames   = 60u;
+constexpr double        kJoinerGiveUpSeconds  = 60.0;
+
+struct JoinerRun
+{
+	ognet::test::VirtualNetwork network{ ognet::test::NetworkMode::Steady };
+	brawlerStdTraitsTest::PeerLog authorityLog;
+	brawlerStdTraitsTest::PeerLog clientLog;
+	std::atomic<bool>             authorityUp{ false };
+	std::atomic<bool>             stop{ false };
+	std::uint32_t                 primaryId = 0u;
+	std::uint32_t                 joinerId = 0u;
+	std::optional<glm::vec3>      primaryAtFirstJoinerPose;
+	std::optional<glm::vec3>      joinerFirstPose;
+	std::optional<glm::vec3>      joinerSeed;
+	std::uint32_t                 joinerSlot = brawlerRingout::SpawnSlotAllocator::kNoFreeSlot;
+	std::atomic<bool>             clientSawTheJoiner{ false };
+	std::atomic<bool>             posed{ false };
+};
+
+inline ogsession::LocalPlayerAdmissionConfig fourPerConnection()
+{
+	ogsession::LocalPlayerAdmissionConfig config;
+	config.maxPerConnection = 4u;
+	return config;
+}
+
+inline void runJoinerAuthority(JoinerRun& run)
+{
+	const ogsimhoststd::PeerScope scope(run.authorityLog.context);
+	SessionPeer peer(run.network.addHost(brawlerStdTraitsTest::kServerHostIndex),
+		brawlerStdTraitsTest::endpointConfig(ognet::Role::Server), brawlerStdSessionTest::spawnConfig());
+	if (!peer.open(std::nullopt))
+		return;
+	peer.startSession(brawlerStdTraitsTest::MapConfig{}, brawlerStdTraitsTest::floorWorld(), fourPerConnection());
+	run.authorityUp.store(true);
+	const double giveUp = ogsimhoststd::monotonicSeconds() + kJoinerGiveUpSeconds;
+	double last = ogsimhoststd::monotonicSeconds();
+	while (!run.stop.load() && ogsimhoststd::monotonicSeconds() < giveUp)
+	{
+		std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kFrameSeconds));
+		const double now = ogsimhoststd::monotonicSeconds();
+		peer.frame(now - last);
+		last = now;
+		peer.forEachSeat([&](SimConnectionId, std::uint8_t localIndex, std::uint32_t simId)
+		{
+			if (localIndex == 0u)
+				run.primaryId = simId;
+			else if (localIndex == 1u)
+				run.joinerId = simId;
+		});
+		if (run.joinerId == 0u || run.joinerFirstPose.has_value())
+			continue;
+		const std::map<std::uint32_t, ogsimhoststd::Pose> poses = peer.renderSink().poses();
+		const auto joiner = poses.find(run.joinerId);
+		const auto primary = poses.find(run.primaryId);
+		if (joiner == poses.end() || !joiner->second.applied || primary == poses.end())
+			continue;
+		run.joinerFirstPose = joiner->second.position;
+		run.primaryAtFirstJoinerPose = primary->second.position;
+		run.joinerSlot = peer.game().roster().spawnSlotOf(run.joinerId);
+		for (const brawlerStdSessionTest::Seed& seed : peer.renderSink().seeds())
+		{
+			if (seed.simId == run.joinerId)
+				run.joinerSeed = seed.position;
+		}
+		run.posed.store(true);
+	}
+	peer.close();
+	peer.stopSession();
+}
+
+inline void runJoinerClient(JoinerRun& run)
+{
+	const ogsimhoststd::PeerScope scope(run.clientLog.context);
+	SessionPeer peer(run.network.addHost(brawlerStdSessionTest::kClientAHostIndex),
+		brawlerStdTraitsTest::endpointConfig(ognet::Role::Client), brawlerStdSessionTest::spawnConfig());
+	if (!peer.open(ognet::test::virtualHostAddress(brawlerStdTraitsTest::kServerHostIndex, brawlerStdTraitsTest::kServerPort)))
+		return;
+	std::optional<std::uint32_t> ownId;
+	brawlerStdSessionTest::SessionPeerState state;
+	const bool joined = brawlerStdSessionTest::frameSessionUntil(peer, state, [&]
+	{
+		for (const ogsimnet::RosterEntry& entry : peer.lanes().client()->roster().entries())
+		{
+			if (entry.isLocal() && entry.localIndex == 0u)
+				ownId = entry.simId;
+		}
+		return (ownId.has_value() && peer.lanes().client()->heldClockSample().has_value()) || run.stop.load();
+	}) && ownId.has_value();
+	if (joined)
+	{
+		peer.startSession(brawlerStdTraitsTest::MapConfig{}, brawlerStdTraitsTest::floorWorld());
+		std::uint32_t framesRegistered = 0u;
+		bool requested = false;
+		const double giveUp = ogsimhoststd::monotonicSeconds() + kJoinerGiveUpSeconds;
+		double last = ogsimhoststd::monotonicSeconds();
+		while (!run.stop.load() && ogsimhoststd::monotonicSeconds() < giveUp)
+		{
+			std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kFrameSeconds));
+			const double now = ogsimhoststd::monotonicSeconds();
+			peer.frame(now - last);
+			last = now;
+			peer.adoptRoster(&brawlerStdTraitsTest::prototypeOf, [&peer](std::uint32_t simId) { return peer.mailboxProvider(simId); });
+			framesRegistered += peer.registered(*ownId) ? 1u : 0u;
+			if (!requested && framesRegistered >= kPrimaryStandFrames)
+				requested = peer.lanes().sendLocalPlayerRequest(ogsimnet::LocalPlayerOp::Join, 1u);
+			peer.forEachRosterEntry([&](const ogsimnet::RosterEntry& entry)
+			{
+				if (entry.localIndex == 1u && peer.registered(entry.simId))
+					run.clientSawTheJoiner.store(true);
+			});
+		}
+	}
+	peer.close();
+	peer.stopSession();
+}
+
+inline float planarDistance(const glm::vec3& a, const glm::vec3& b)
+{
+	const float dx = a.x - b.x;
+	const float dz = a.z - b.z;
+	return std::sqrt(dx * dx + dz * dz);
+}
+} // namespace brawlerStdJoinerTest
+
+TEST_CASE("BrawlerStdGame.AJoinerOfIndexOneStandsBesideItsPrimaryAtItsFirstAuthorityPose", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdJoinerTest;
+
+	JoinerRun run;
+	std::thread authority([&] { runJoinerAuthority(run); });
+	const bool up = brawlerStdSessionTest::waitUntil([&] { return run.authorityUp.load(); });
+	std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kWarmupSeconds));
+	std::thread client([&] { runJoinerClient(run); });
+	const bool posed = brawlerStdSessionTest::waitUntil([&] { return run.posed.load() && run.clientSawTheJoiner.load(); });
+	run.stop.store(true);
+	client.join();
+	authority.join();
+
+	const glm::vec3 primary = run.primaryAtFirstJoinerPose.value_or(glm::vec3(std::numeric_limits<float>::quiet_NaN()));
+	const glm::vec3 joiner = run.joinerFirstPose.value_or(glm::vec3(std::numeric_limits<float>::quiet_NaN()));
+	INFO("primary id " << run.primaryId << " at (" << primary.x << ", " << primary.y << ", " << primary.z << "); joiner id "
+		<< run.joinerId << " first at (" << joiner.x << ", " << joiner.y << ", " << joiner.z << "), slot " << run.joinerSlot
+		<< ", seeded " << run.joinerSeed.has_value() << "; the client registered it " << run.clientSawTheJoiner.load());
+	WARN("[BrawlerStdSession.Joiner] distance from the primary at the joiner's first authority pose: "
+		<< planarDistance(joiner, primary) << " m (3D " << glm::length(joiner - primary) << " m)");
+	REQUIRE(up);
+	REQUIRE(posed);
+	CHECK(run.primaryId == 1u);
+	CHECK(run.joinerId == 2u);
+	CHECK(run.joinerSlot == 1u);
+	CHECK(glm::length(joiner - primary) <= kJoinerBound);
+	REQUIRE(run.joinerSeed.has_value());
+	CHECK(glm::length(*run.joinerSeed - primary) <= kJoinerBound);
+	CHECK(glm::length(joiner - brawlerStdSessionTest::kSpawn01) > kJoinerBound);
 }
 
 #endif // WITH_LOW_LEVEL_TESTS

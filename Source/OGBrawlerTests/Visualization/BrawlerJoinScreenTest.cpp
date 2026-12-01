@@ -708,6 +708,13 @@ TEST_CASE("JoinScreen.TheLocalPlayerLimitNoticeStatesTheLimitAndFadesAfterItsWin
     CHECK_FALSE(localPlayerLimitNoticeVisible(std::numeric_limits<float>::quiet_NaN()));
 }
 
+TEST_CASE("JoinScreen.TheSessionFullNoticeStatesTheSessionsPlayerLimit",
+          "[BrawlerJoinScreen][JoinScreenText]")
+{
+    CHECK(localPlayerSessionFullNoticeText(8) == "No local player added: the session already has 8 players, the most it can have.");
+    CHECK(localPlayerSessionFullNoticeText(3) == "No local player added: the session already has 3 players, the most it can have.");
+}
+
 TEST_CASE("JoinScreen.TheBuildLineShowsDevWhenThereIsNoLabel",
           "[BrawlerJoinScreen][JoinScreenText]")
 {
