@@ -127,10 +127,11 @@ static float scoreboardCenterY(const ScoreboardLayout& layout, std::size_t drawn
 // silently drifts from its source is worse than no constant at all.
 //
 // ⛔ THIS COPY IS NOT THE AUTHORITY AND NOTHING BELOW TREATS IT AS ONE. The palette itself
-// is `kBrawlerPalette` in `OGBrawlerUECharacter.cpp`, which this target does not link, so
-// no assertion here can be a claim ABOUT it. Two other mechanisms carry that claim: a
+// is `vizPalette::kBrawlerPalette` in og-brawler's `Presentation/VizPalette.h` (it was in
+// `OGBrawlerUECharacter.cpp` until og-brawler-bevy task 33), and no assertion here is a claim
+// ABOUT it. Two other mechanisms carry that claim: a
 // `static_assert` at the palette's own declaration pins its CARDINALITY against
-// `kScoreboardMaxRows`, and review pins the entries. What these eight values are for is a
+// `kScoreboardMaxRows`, and `PresentationPaletteTest.cpp` pins the entries. What these eight values are for is a
 // REALISM ARM -- the properties asserted below (distinct in, distinct out; unchanged by the
 // dead flag) are properties of the BOARD, and they are worth checking against colours that
 // are actually close together rather than only against synthetic opposites. If the shipped
