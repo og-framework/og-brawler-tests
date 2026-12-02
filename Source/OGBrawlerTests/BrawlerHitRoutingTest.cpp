@@ -615,7 +615,7 @@ struct FEndToEndRig
             //
             // ⭐ [movement-sim task 86] THE ONE EXCEPTION IS THE FOLLOW-UP PRESS, and it is
             // HELD rather than pulsed because held is what the shipped input path delivers.
-            // `UOGBrawlerInputCollectionComponent::m_leftAttack` is a LATCHED LEVEL bool (set
+            // `brawlerInputCollection::BrawlerInputSample::leftAttack` is a LATCHED LEVEL bool (set
             // from Enhanced Input's Triggered, cleared on Completed), `makeSimPlayerInput`
             // forwards it verbatim, and the machine's Idle entry is a LEVEL test --
             // `if (playerInput.attackLeft || playerInput.attackRight)`. A player who holds the
