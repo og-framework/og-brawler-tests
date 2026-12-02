@@ -1345,8 +1345,10 @@ inline void runJoinerAuthority(JoinerRun& run)
 		const std::map<std::uint32_t, ogsimhoststd::Pose> poses = peer.renderSink().poses();
 		for (const auto& [simId, pose] : poses)
 		{
-			if (pose.applied)
-				run.authorityFirstPoses.try_emplace(simId, pose.position);
+			if (!pose.applied)
+				continue;
+			run.authorityFirstPoses.try_emplace(simId, pose.position);
+			run.authorityFinalPoses[simId] = pose.position;
 		}
 		if (run.joinerId != 0u && run.joinerRegisteredAt.load() == 0.0 && peer.registered(run.joinerId))
 			run.joinerRegisteredAt.store(ogsimhoststd::monotonicSeconds());
@@ -1365,11 +1367,6 @@ inline void runJoinerAuthority(JoinerRun& run)
 				run.joinerSeed = seed.position;
 		}
 		run.posed.store(true);
-	}
-	for (const auto& [simId, pose] : peer.renderSink().poses())
-	{
-		if (pose.applied)
-			run.authorityFinalPoses[simId] = pose.position;
 	}
 	peer.close();
 	peer.stopSession();

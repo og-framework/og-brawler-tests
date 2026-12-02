@@ -8,6 +8,7 @@
 
 #include "CoreMinimal.h"
 
+#include "OGBrawlerUnreal/CameraMathUImpl.h"
 #include "OGBrawlerUnreal/PresentationRecordUImpl.h"
 
 #include "OGBrawler/BrawlerControlsHud.h"
@@ -15,6 +16,7 @@
 #include "OGBrawler/BrawlerScoreboardVisualization.h"
 #include "OGBrawler/DAttackCamera.h"
 #include "OGBrawler/InputMapping/GameInputMapping.h"
+#include "OGBrawler/Presentation/BrawlerCameraDirector.h"
 #include "OGBrawler/Presentation/VizDrawList.h"
 
 #include "glm/mat3x3.hpp"
@@ -701,19 +703,16 @@ private:
 		if (owner.state.has_value())
 			same("CI.before", step.before, *owner.state);
 
-		const float targetPitchDeg = dAttackCameraBehaviour::pitchDegFromUEPitchDegrees(static_cast<float>(step.isoPitchDeg), step.settings);
-		glm::vec3 groundUp = dAttackCameraBehaviour::kCameraUp;
-		if (step.groundKnown)
-			groundUp = step.groundUpUe;
-		else
+		if (!step.groundKnown)
 			same("CI.groundUpUe", step.groundUpUe, dAttackCameraBehaviour::kCameraUp);
-		const bool groundSupported = step.groundKnown && step.groundSupportedRaw;
-		const glm::vec3 targetUp = dAttackCameraBehaviour::cameraTargetUp(groundUp, groundSupported);
-		const float mouseXSign = step.invertMouseX ? -1.f : 1.f;
-		const dAttackCameraBehaviour::OrbitCameraInput input{ step.blockLook,
-			glm::vec2(mouseXSign * step.lookUnits.x, step.lookUnits.y), glm::vec2(step.aimStick.x, -step.aimStick.y),
-			targetPitchDeg, targetUp, groundUp, groundSupported,
-			dAttackCameraBehaviour::yawDegFromUEYawDegrees(static_cast<float>(step.isoYawDeg)) };
+		const std::optional<brawlerCameraDirector::SoloGround> ground = step.groundKnown
+			? std::optional<brawlerCameraDirector::SoloGround>(
+				brawlerCameraDirector::SoloGround{ step.groundUpUe, step.groundSupportedRaw })
+			: std::nullopt;
+		const dAttackCameraBehaviour::OrbitCameraInput input = brawlerCameraDirector::soloCameraInput(
+			brawlerCameraDirector::SoloLookControls{ step.blockLook, step.lookUnits, step.aimStick }, ground,
+			static_cast<float>(step.isoPitchDeg), static_cast<float>(step.isoYawDeg), step.invertMouseX, step.settings);
+		const float targetPitchDeg = input.targetPitchDeg;
 		same("CI.input", step.input, input);
 		same("CI.after", step.after, dAttackCameraBehaviour::integrate(step.deltaSeconds, input, step.settings, step.before));
 
@@ -734,14 +733,12 @@ private:
 		if (owner.fov.has_value())
 			same("CB.fovBefore", boom.fovBefore, *owner.fov);
 
-		const dAttackCameraBehaviour::WorldView view = dAttackCameraBehaviour::worldView(boom.state, boom.settings);
-		const FRotator boomRotation(-view.pitchDeg, view.yawDeg, 0.f);
+		const brawlerCameraDirector::SoloBoom solo =
+			brawlerCameraDirector::soloBoom(boom.state, boom.targetPitchDeg, boom.settings, boom.aspect);
+		const FRotator boomRotation(-solo.view.pitchDeg, solo.view.yawDeg, 0.f);
 		same("CB.rotation", boom.rotation, glm::dvec3(boomRotation.Pitch, boomRotation.Yaw, boomRotation.Roll));
-		same("CB.armLength", boom.armLength,
-			dAttackCameraBehaviour::boomLength(boom.state.pitchDeg, boom.targetPitchDeg, boom.settings));
-		const float renderedFovDeg = dAttackCameraBehaviour::horizontalFovDeg(
-			dAttackCameraBehaviour::fovAtPitch(boom.state.pitchDeg, boom.targetPitchDeg, boom.settings), boom.settings.fovAxis,
-			boom.aspect);
+		same("CB.armLength", boom.armLength, solo.armLength);
+		const float renderedFovDeg = solo.renderedFovDeg;
 		same("CB.fovRendered", boom.fovRendered, renderedFovDeg);
 		same("CB.fovAfter", boom.fovAfter,
 			FMath::IsNearlyEqual(boom.fovBefore, renderedFovDeg) ? boom.fovBefore : renderedFovDeg);
@@ -758,10 +755,11 @@ private:
 		if (camera.hasCamera && m_shared.fov.has_value())
 			same("SC.fovBefore", camera.fovBefore, *m_shared.fov);
 
-		const dAttackCameraBehaviour::IsoFramingSettings framing =
-			dAttackCameraBehaviour::resolveIsoFraming(camera.matchSolo, camera.isoOwn, camera.solo, camera.aspect);
+		const brawlerCameraDirector::SharedLens lens =
+			brawlerCameraDirector::sharedLens(camera.matchSolo, camera.isoOwn, camera.solo, camera.aspect);
+		const dAttackCameraBehaviour::IsoFramingSettings framing = lens.framing;
 		same("SC.framing", camera.framing, framing);
-		const float renderedFov = dAttackCameraBehaviour::horizontalFovDeg(framing.fovDeg, framing.fovAxis, camera.aspect);
+		const float renderedFov = lens.renderedFovDegrees;
 		same("SC.renderedFov", camera.renderedFov, renderedFov);
 		const float fovAfter = !camera.hasCamera ? 0.f
 			: (FMath::IsNearlyEqual(camera.fovBefore, renderedFov) ? camera.fovBefore : renderedFov);
@@ -788,7 +786,6 @@ private:
 		TArray<FVector> positions;
 		for (const glm::dvec3& position : camera.positions)
 			positions.Add(FVector(position.x, position.y, position.z));
-		const FBox box(positions);
 
 		const FQuat cameraRot(camera.quatXyz.x, camera.quatXyz.y, camera.quatXyz.z, camera.quatW);
 		if (camera.rotationSet)
@@ -805,28 +802,20 @@ private:
 		m_shared.quatXyz = camera.quatXyz;
 		m_shared.quatW = camera.quatW;
 
-		const FQuat invCameraRot = cameraRot.Inverse();
-		FVector corners[8];
-		box.GetVertices(corners);
-		FBox cameraLocalBox(EForceInit::ForceInitToZero);
-		for (const FVector& corner : corners)
-			cameraLocalBox += invCameraRot.RotateVector(corner);
-		const FVector cameraLocalExtent = cameraLocalBox.GetExtent();
-		const float halfScreenH = cameraLocalExtent.Y;
-		const float halfScreenV = cameraLocalExtent.Z;
-		same("SC.halfScreenH", camera.halfScreenH, halfScreenH);
-		same("SC.halfScreenV", camera.halfScreenV, halfScreenV);
-
 		const FVector forward = cameraRot.GetForwardVector();
 		same("SC.forward", camera.forward, glm::dvec3(forward.X, forward.Y, forward.Z));
-		const float targetDistance = dAttackCameraBehaviour::isoFramingDistance(halfScreenH, halfScreenV, camera.aspect, framing);
-		same("SC.targetDistance", camera.targetDistance, targetDistance);
-		const FVector targetLocation = box.GetCenter() - forward * targetDistance;
+		const brawlerCameraDirector::GroupFraming<cameraMathUImpl::UnrealCameraMath> group =
+			brawlerCameraDirector::frameGroup<cameraMathUImpl::UnrealCameraMath>(positions, cameraRot, forward,
+				FVector(camera.locationBefore.x, camera.locationBefore.y, camera.locationBefore.z), camera.trackingBefore,
+				camera.deltaSeconds, framing, camera.aspect,
+				brawlerCameraDirector::SharedFollow{ camera.deadzone, camera.stopCm, camera.posLerp });
+		same("SC.halfScreenH", camera.halfScreenH, group.halfScreenH);
+		same("SC.halfScreenV", camera.halfScreenV, group.halfScreenV);
+		same("SC.targetDistance", camera.targetDistance, group.targetDistance);
+		const FVector targetLocation = group.targetLocation;
 		same("SC.targetLocation", camera.targetLocation, glm::dvec3(targetLocation.X, targetLocation.Y, targetLocation.Z));
 
-		const dAttackCameraBehaviour::FollowStep step = dAttackCameraBehaviour::followStep(camera.locationBefore,
-			glm::dvec3(targetLocation.X, targetLocation.Y, targetLocation.Z), camera.trackingBefore, camera.deltaSeconds,
-			camera.posLerp, camera.deadzone, camera.stopCm);
+		const dAttackCameraBehaviour::FollowStep step = group.step;
 		same("SC.trackingAfter", camera.trackingAfter, step.tracking);
 		same("SC.locationSet", camera.locationSet, step.tracking);
 		same("SC.locationAfter", camera.locationAfter, step.position);

@@ -29,16 +29,21 @@ come in the order camera, visualization, HUD: a record of an earlier seam after 
 in Unreal's Engine module, which this test does not link.
 
 **Solo camera.** `CS`: the state is `seedFromUERotation` of the recorded iso rotation. `CI`: the input is rebuilt from
-the raw values with the character's arithmetic (mouse sign, stick Y flip, the ground up or `kCameraUp`,
-`cameraTargetUp`, the target pitch and the iso yaw from the iso rotation) and must equal the recorded input; the state
+the raw values by og-brawler's `brawlerCameraDirector::soloCameraInput`, the function the character calls since
+og-brawler-bevy task 48 (mouse sign, stick Y flip, the ground up or `kCameraUp`, `cameraTargetUp`, the target pitch
+and the iso yaw from the iso rotation), and must equal the recorded input; the state
 after is `integrate` of it; the state before is the owner's previous state; `deltaSeconds` is the frame's world delta.
 `CB`: the state, settings and target pitch are the owner's from the same frame, and the rotation, arm length and FOV
-are `worldView`, `boomLength`, `fovAtPitch` and `horizontalFovDeg` with the character's FOV update rule; the FOV before
+are `brawlerCameraDirector::soloBoom` (`worldView`, `boomLength`, `fovAtPitch` and `horizontalFovDeg`) with the
+character's FOV update rule; the FOV before
 is the owner's previous FOV after.
 
-**Shared camera.** The actor's `Tick` transcribed: `resolveIsoFraming`, the rendered FOV and the FOV update rule, the
-rotation-set test, the box of the positions rotated into camera space by the actor's quaternion, the half extents,
-`isoFramingDistance`, the target location along the forward vector, and `followStep`; the location, tracking flag and
+**Shared camera.** The actor's `Tick`, through the functions it calls since og-brawler-bevy task 48:
+`brawlerCameraDirector::sharedLens` (`resolveIsoFraming` and the rendered FOV), the FOV update rule, the rotation-set
+test, and `brawlerCameraDirector::frameGroup` instantiated with Unreal's math policy
+(`cameraMathUImpl::UnrealCameraMath`, root `Source/OGBrawlerUnreal/CameraMathUImpl.h`): the box of the positions
+rotated into camera space by the actor's quaternion, the half extents, `isoFramingDistance`, the target location along
+the forward vector, and `followStep`; the location, tracking flag and
 FOV before are the previous frame's after.
 The quaternion is a recorded input, not a derived value: the actor rotates only when its rotation is more than
 0.01° from the target, so its quaternion can be the one it had before the first tick, which is 3 ulp from the target's
@@ -55,9 +60,10 @@ the recorded size; a text measurement is answered with the recorded measurement 
 is the recorded one. The calls it makes must equal the recorded calls. A HUD call outside a section fails; so does a
 section this replay does not draw (the join screen and the two input-history displays), by name: `does not draw it`.
 
-The transcriptions are of code that lives in og-brawler-unreal's `SharedIsometricCameraActor.cpp` and
-`OGBrawlerUEHUD.cpp`, which no engine-free test reaches yet; if that code changes, the real recordings stop replaying
-until the transcription follows.
+The HUD transcriptions are of code that lives in og-brawler-unreal's `OGBrawlerUEHUD.cpp`, which no engine-free test
+reaches yet; if that code changes, the real recordings stop replaying until the transcription follows. The camera
+replays call the same og-brawler functions Unreal calls, so only the glue left in the actor and the character (the
+FOV update rule, the rotation-set test and the recorded quaternion) is still transcribed here.
 
 ## 3. The cases
 
