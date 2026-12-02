@@ -478,6 +478,16 @@ inline bool bitEqual(const std::optional<glm::vec3>& a, const glm::vec3& b)
 	return a.has_value() && bitEqual(*a, b);
 }
 
+inline SimulatableBrawler::StateType authorityStateAt(const glm::vec3& position, const std::optional<glm::vec3>& pendingTeleport)
+{
+	SimulatableBrawler::StateType state = brawlerStdTraitsTest::prototypeOf(0u).getAllState().getState();
+	state.edit<brawlerMovementSimulation::State>().bodyState.position = position;
+	brawlerMovementSimulation::InitialConditions& ic = state.edit<brawlerMovementSimulation::InitialConditions>();
+	ic.teleportPending = pendingTeleport.has_value() ? 1u : 0u;
+	ic.teleportPos     = pendingTeleport.value_or(glm::vec3(0.f));
+	return state;
+}
+
 inline std::vector<brawlerRingout::LevelSpawnPoint> threePlacements()
 {
 	return {
@@ -571,6 +581,58 @@ TEST_CASE("BrawlerStdGame.AClientsBodiesCreatedStampsTheBindingsOnly", "[Brawler
 	CHECK(game.roster().spawnSlotOf(1u) == SpawnSlotAllocator::kNoFreeSlot);
 	CHECK_FALSE(game.spawnPositionOf(1u).has_value());
 	CHECK(log.count("tryRegister:") == 0u);
+}
+
+TEST_CASE("BrawlerStdGame.AClientStartsFromTheAuthoritysPosition", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(false, false, staticData);
+	const std::unique_ptr<SimulatableBrawler> brawler = brawlerWithBody(7u);
+	game.afterBodiesCreated(*brawler, 3u, false);
+	REQUIRE(movementIC(*brawler).teleportPending == 0u);
+	REQUIRE_FALSE(game.spawnPositionOf(3u).has_value());
+
+	const glm::vec3 p(4.25f, 1.0625f, -7.5f);
+	const SimulatableBrawler::StateType authority = authorityStateAt(p, std::nullopt);
+	CHECK(bitEqual(StdGame::authorityStartOf(authority), p));
+	game.startFromAuthority(*brawler, 3u, authority, 412u);
+
+	CHECK(movementIC(*brawler).teleportPending == 1u);
+	CHECK(bitEqual(movementIC(*brawler).teleportPos, p));
+	CHECK(bitEqual(game.spawnPositionOf(3u), p));
+	CHECK(game.roster().spawnSlotOf(3u) == SpawnSlotAllocator::kNoFreeSlot);
+	CHECK(log.exact("[Brawler.ClientStart] id=3 authorityTick=412 to=(4.2500, 1.0625, -7.5000)") == 1u);
+
+	game.onUnregistered(3u);
+	CHECK_FALSE(game.spawnPositionOf(3u).has_value());
+}
+
+TEST_CASE("BrawlerStdGame.AClientStartsAtTheAuthoritysPendingTeleportTarget", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdGameTest;
+
+	LogCapture log;
+	StdGame game;
+	StaticData staticData;
+	game.beforeWorldBuild(false, false, staticData);
+	const std::unique_ptr<SimulatableBrawler> brawler = brawlerWithBody(7u);
+	game.afterBodiesCreated(*brawler, 4u, false);
+
+	const glm::vec3 p(4.25f, 1.0625f, -7.5f);
+	const glm::vec3 q(-3.f, 2.f, 3.f);
+	const SimulatableBrawler::StateType authority = authorityStateAt(p, q);
+	CHECK(bitEqual(StdGame::authorityStartOf(authority), q));
+	game.startFromAuthority(*brawler, 4u, authority, 9u);
+
+	CHECK(movementIC(*brawler).teleportPending == 1u);
+	CHECK(bitEqual(movementIC(*brawler).teleportPos, q));
+	CHECK_FALSE(bitEqual(movementIC(*brawler).teleportPos, p));
+	CHECK(bitEqual(game.spawnPositionOf(4u), q));
+	CHECK(log.exact("[Brawler.ClientStart] id=4 authorityTick=9 to=(-3.0000, 2.0000, 3.0000)") == 1u);
 }
 
 TEST_CASE("BrawlerStdGame.TheNinthAuthorityBrawlerHoldsNoSlotAndGetsNoTeleport", "[BrawlerStdTraits][BrawlerStdGame]")
@@ -796,6 +858,11 @@ static_assert(TickDriverRenderSink<RecordingPoseTable>, "the recording pose tabl
 
 using SessionPeer   = ogsimhoststd::StdSessionHost<GameTraits, RecordingPoseTable>;
 using SessionEntity = SessionPeer::Entity;
+
+static_assert(ogsimhoststd::StdGameClientStartHookWellFormed<SessionPeer::Game, SessionPeer::Simulatable>,
+	"BrawlerStdGame::startFromAuthority is og-sim-host's optional client start hook, callable as startFromAuthority(simulatable, "
+	"simId, const StateType&, authorityTick) -> void; BrawlerStdGame.h is a template on its engine traits, so the hook is checked "
+	"here, on the session test's concrete game (og-brawler-bevy task 76c)");
 
 constexpr std::uint8_t  kClientAHostIndex  = 10u;
 constexpr std::uint8_t  kClientBHostIndex  = 11u;
@@ -1235,6 +1302,13 @@ struct JoinerRun
 	std::uint32_t                 joinerSlot = brawlerRingout::SpawnSlotAllocator::kNoFreeSlot;
 	std::atomic<bool>             clientSawTheJoiner{ false };
 	std::atomic<bool>             posed{ false };
+	std::atomic<double>           joinerRegisteredAt{ 0.0 };
+	std::map<std::uint32_t, glm::vec3> authorityFirstPoses;
+	std::map<std::uint32_t, glm::vec3> authorityFinalPoses;
+	brawlerStdTraitsTest::PeerLog      lateClientLog;
+	std::uint32_t                      lateOwnId = 0u;
+	std::map<std::uint32_t, glm::vec3> lateFirstPoses;
+	std::atomic<bool>                  lateSawEveryBrawler{ false };
 };
 
 inline ogsession::LocalPlayerAdmissionConfig fourPerConnection()
@@ -1263,14 +1337,21 @@ inline void runJoinerAuthority(JoinerRun& run)
 		last = now;
 		peer.forEachSeat([&](SimConnectionId, std::uint8_t localIndex, std::uint32_t simId)
 		{
-			if (localIndex == 0u)
+			if (localIndex == 0u && run.primaryId == 0u)
 				run.primaryId = simId;
 			else if (localIndex == 1u)
 				run.joinerId = simId;
 		});
+		const std::map<std::uint32_t, ogsimhoststd::Pose> poses = peer.renderSink().poses();
+		for (const auto& [simId, pose] : poses)
+		{
+			if (pose.applied)
+				run.authorityFirstPoses.try_emplace(simId, pose.position);
+		}
+		if (run.joinerId != 0u && run.joinerRegisteredAt.load() == 0.0 && peer.registered(run.joinerId))
+			run.joinerRegisteredAt.store(ogsimhoststd::monotonicSeconds());
 		if (run.joinerId == 0u || run.joinerFirstPose.has_value())
 			continue;
-		const std::map<std::uint32_t, ogsimhoststd::Pose> poses = peer.renderSink().poses();
 		const auto joiner = poses.find(run.joinerId);
 		const auto primary = poses.find(run.primaryId);
 		if (joiner == poses.end() || !joiner->second.applied || primary == poses.end())
@@ -1284,6 +1365,11 @@ inline void runJoinerAuthority(JoinerRun& run)
 				run.joinerSeed = seed.position;
 		}
 		run.posed.store(true);
+	}
+	for (const auto& [simId, pose] : peer.renderSink().poses())
+	{
+		if (pose.applied)
+			run.authorityFinalPoses[simId] = pose.position;
 	}
 	peer.close();
 	peer.stopSession();
@@ -1335,6 +1421,61 @@ inline void runJoinerClient(JoinerRun& run)
 	peer.stopSession();
 }
 
+constexpr double      kLateClientAfterJoinerSeconds = 1.0;
+constexpr std::size_t kLateClientBrawlers           = 3u;
+constexpr float       kLateStartBound               = 0.25f;
+
+inline void runLateClient(JoinerRun& run)
+{
+	const ogsimhoststd::PeerScope scope(run.lateClientLog.context);
+	SessionPeer peer(run.network.addHost(brawlerStdSessionTest::kClientBHostIndex),
+		brawlerStdTraitsTest::endpointConfig(ognet::Role::Client), brawlerStdSessionTest::spawnConfig());
+	peer.startClientsAtAuthority();
+	if (!peer.open(ognet::test::virtualHostAddress(brawlerStdTraitsTest::kServerHostIndex, brawlerStdTraitsTest::kServerPort)))
+		return;
+	std::optional<std::uint32_t> ownId;
+	brawlerStdSessionTest::SessionPeerState state;
+	const bool joined = brawlerStdSessionTest::frameSessionUntil(peer, state, [&]
+	{
+		for (const ogsimnet::RosterEntry& entry : peer.lanes().client()->roster().entries())
+		{
+			if (entry.isLocal() && entry.localIndex == 0u)
+				ownId = entry.simId;
+		}
+		return (ownId.has_value() && peer.lanes().client()->heldClockSample().has_value()) || run.stop.load();
+	}) && ownId.has_value();
+	if (joined)
+	{
+		run.lateOwnId = *ownId;
+		peer.startSession(brawlerStdTraitsTest::MapConfig{}, brawlerStdTraitsTest::floorWorld());
+		const double giveUp = ogsimhoststd::monotonicSeconds() + kJoinerGiveUpSeconds;
+		double last = ogsimhoststd::monotonicSeconds();
+		while (!run.stop.load() && ogsimhoststd::monotonicSeconds() < giveUp)
+		{
+			std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kFrameSeconds));
+			const double now = ogsimhoststd::monotonicSeconds();
+			peer.frame(now - last);
+			last = now;
+			peer.adoptRoster(&brawlerStdTraitsTest::prototypeOf, [&peer](std::uint32_t simId) { return peer.mailboxProvider(simId); });
+			for (const auto& [simId, pose] : peer.renderSink().poses())
+			{
+				if (pose.applied)
+					run.lateFirstPoses.try_emplace(simId, pose.position);
+			}
+			if (run.lateFirstPoses.size() >= kLateClientBrawlers && run.lateFirstPoses.contains(*ownId))
+				run.lateSawEveryBrawler.store(true);
+		}
+	}
+	peer.close();
+	peer.stopSession();
+}
+
+inline glm::vec3 poseOrNaN(const std::map<std::uint32_t, glm::vec3>& poses, std::uint32_t simId)
+{
+	const auto pose = poses.find(simId);
+	return pose != poses.end() ? pose->second : glm::vec3(std::numeric_limits<float>::quiet_NaN());
+}
+
 inline float planarDistance(const glm::vec3& a, const glm::vec3& b)
 {
 	const float dx = a.x - b.x;
@@ -1373,6 +1514,58 @@ TEST_CASE("BrawlerStdGame.AJoinerOfIndexOneStandsBesideItsPrimaryAtItsFirstAutho
 	REQUIRE(run.joinerSeed.has_value());
 	CHECK(glm::length(*run.joinerSeed - primary) <= kJoinerBound);
 	CHECK(glm::length(joiner - brawlerStdSessionTest::kSpawn01) > kJoinerBound);
+}
+
+TEST_CASE("BrawlerStdGame.ALateClientStartsEveryBrawlerAtTheAuthoritysPosition", "[BrawlerStdTraits][BrawlerStdGame]")
+{
+	using namespace brawlerStdJoinerTest;
+
+	JoinerRun run;
+	std::thread authority([&] { runJoinerAuthority(run); });
+	const bool up = brawlerStdSessionTest::waitUntil([&] { return run.authorityUp.load(); });
+	std::this_thread::sleep_for(std::chrono::duration<double>(brawlerStdTraitsTest::kWarmupSeconds));
+	std::thread clientA([&] { runJoinerClient(run); });
+	const bool joinerRegistered = brawlerStdSessionTest::waitUntil([&] { return run.joinerRegisteredAt.load() > 0.0; });
+	const bool joinerStood = brawlerStdSessionTest::waitUntil([&]
+	{
+		return ogsimhoststd::monotonicSeconds() >= run.joinerRegisteredAt.load() + kLateClientAfterJoinerSeconds;
+	});
+	std::thread clientB([&] { runLateClient(run); });
+	const bool sawEveryBrawler = brawlerStdSessionTest::waitUntil([&] { return run.lateSawEveryBrawler.load(); });
+	run.stop.store(true);
+	clientB.join();
+	clientA.join();
+	authority.join();
+
+	const glm::vec3 primaryOnB = poseOrNaN(run.lateFirstPoses, run.primaryId);
+	const glm::vec3 joinerOnB = poseOrNaN(run.lateFirstPoses, run.joinerId);
+	const glm::vec3 ownOnB = poseOrNaN(run.lateFirstPoses, run.lateOwnId);
+	const glm::vec3 primaryFinal = poseOrNaN(run.authorityFinalPoses, run.primaryId);
+	const glm::vec3 joinerFinal = poseOrNaN(run.authorityFinalPoses, run.joinerId);
+	const glm::vec3 ownFirst = poseOrNaN(run.authorityFirstPoses, run.lateOwnId);
+	INFO("ids: primary " << run.primaryId << ", joiner " << run.joinerId << ", B " << run.lateOwnId << "; joiner registered "
+		<< joinerRegistered << ", stood " << joinerStood << ", B saw every brawler " << sawEveryBrawler);
+	INFO("on B, first applied: primary (" << primaryOnB.x << ", " << primaryOnB.y << ", " << primaryOnB.z << "), joiner ("
+		<< joinerOnB.x << ", " << joinerOnB.y << ", " << joinerOnB.z << "), own (" << ownOnB.x << ", " << ownOnB.y << ", "
+		<< ownOnB.z << ")");
+	INFO("on the authority: primary final (" << primaryFinal.x << ", " << primaryFinal.y << ", " << primaryFinal.z
+		<< "), joiner final (" << joinerFinal.x << ", " << joinerFinal.y << ", " << joinerFinal.z << "), B's id first ("
+		<< ownFirst.x << ", " << ownFirst.y << ", " << ownFirst.z << ")");
+	WARN("[BrawlerStdSession.LateClient] B's first poses from the authority's: primary " << glm::length(primaryOnB - primaryFinal)
+		<< " m, joiner " << glm::length(joinerOnB - joinerFinal) << " m, own " << planarDistance(ownOnB, ownFirst)
+		<< " m planar; B's [Brawler.ClientStart] lines "
+		<< brawlerStdSessionTest::linesContaining(run.lateClientLog, "[Brawler.ClientStart] id="));
+	REQUIRE(up);
+	REQUIRE(joinerRegistered);
+	REQUIRE(sawEveryBrawler);
+	CHECK(run.primaryId == 1u);
+	CHECK(run.joinerId == 2u);
+	CHECK(run.lateOwnId == 3u);
+	CHECK(glm::length(primaryOnB - primaryFinal) <= kLateStartBound);
+	CHECK(glm::length(joinerOnB - joinerFinal) <= kLateStartBound);
+	CHECK(glm::length(joinerOnB - brawlerStdSessionTest::kSpawn01) > kJoinerBound);
+	CHECK(glm::length(joinerOnB) > kJoinerBound);
+	CHECK(planarDistance(ownOnB, ownFirst) <= kLateStartBound);
 }
 
 #endif // WITH_LOW_LEVEL_TESTS
