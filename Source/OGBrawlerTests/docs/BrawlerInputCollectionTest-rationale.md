@@ -71,6 +71,11 @@ Over the engine-free `SimAimFrame`:
   climbs; the same ray on flat ground gives a level aim, at least 0.1 away.
 * **A near-parallel ray** (1e-6 down per unit across, under `dInput::aimPlane::kParallelTolerance`) is rejected: the aim
   is zero. A ray 0.01 down per unit across is accepted, so the reject is the tolerance, not any shallow ray.
+* **No cursor ray** (og-brawler-bevy task 79): `BrawlerInputCollection.ACursorRayNotFoundGivesNoMouseAimAndTheCameraForwardAim`
+  passes the flat-ground ray to `mouseAimFromCursorRay`. Found, it gives (0.6, 0, −0.8); not found, the same ray gives
+  a zero aim. A bound collection with a camera forward tilted down then aims along the mouse aim, and with the zero aim
+  along the camera's flat forward, `simFrame::kForward`. Seen failing in task 79: with the not-found check removed from
+  `mouseAimFromCursorRay`, the zero-aim check and the forward-aim check fail.
 
 Unreal's frame policy (`UeAimFrame`, in the component's `.cpp`) is not reachable from this module; its arithmetic is the
 same calls in the same order as before the move.

@@ -694,6 +694,7 @@ private:
 		owner.state = seed.state;
 		owner.settings = seed.settings;
 		owner.targetPitchDeg = dAttackCameraBehaviour::pitchDegFromUEPitchDegrees(static_cast<float>(seed.isoPitchDeg), seed.settings);
+		owner.fov.reset();
 	}
 
 	void on(const SoloCameraIntegrate& step)
@@ -1546,6 +1547,55 @@ std::vector<std::string> withTheLastCameraCallAfterTheVisualization(const std::v
 	return result;
 }
 
+std::vector<std::string> withTheFirstFrameRepeatedAtTheEnd(const std::vector<std::string>& lines)
+{
+	std::vector<Record> records;
+	for (const std::string& line : lines)
+		records.push_back(*decode(line));
+	const auto isFrame = [&](std::size_t index) { return std::holds_alternative<FrameStart>(records[index]); };
+
+	std::size_t frameStart = 0u;
+	while (frameStart < records.size() && !isFrame(frameStart))
+		++frameStart;
+	std::size_t frameEnd = frameStart + 1u;
+	while (frameEnd < records.size() && !isFrame(frameEnd))
+		++frameEnd;
+	std::uint64_t lastFrame = 0u;
+	for (const Record& record : records)
+	{
+		if (const FrameStart* start = std::get_if<FrameStart>(&record))
+			lastFrame = std::max(lastFrame, start->frame);
+	}
+	if (frameStart >= records.size())
+		return lines;
+
+	std::vector<std::string> result = lines;
+	for (std::size_t index = frameStart; index < frameEnd; ++index)
+	{
+		Record copy = records[index];
+		if (FrameStart* start = std::get_if<FrameStart>(&copy))
+			start->frame = lastFrame + 1u;
+		else if (std::optional<Placement> where = placementOf(copy))
+		{
+			where->frame = lastFrame + 1u;
+			setPlacement(copy, *where);
+		}
+		result.push_back(encodeRecord(copy));
+	}
+	return result;
+}
+
+std::vector<const SoloCameraBoom*> boomsOf(const std::vector<Record>& records)
+{
+	std::vector<const SoloCameraBoom*> booms;
+	for (const Record& record : records)
+	{
+		if (const SoloCameraBoom* boom = std::get_if<SoloCameraBoom>(&record))
+			booms.push_back(boom);
+	}
+	return booms;
+}
+
 std::size_t countIf(const std::vector<std::string>& lines, const std::function<bool(const Record&)>& predicate)
 {
 	std::size_t n = 0u;
@@ -1711,6 +1761,28 @@ TEST_CASE("PresentationReplay.AnUnreplayedHudSectionFailsTheReplay", "[Character
 	const Report report = replayLines(lines);
 	INFO(report.summary());
 	CHECK(report.mentions("does not draw it"));
+}
+
+TEST_CASE("PresentationReplay.ACameraSeedStartsItsOwnersFovAfresh", "[CharacterViz][PresentationReplay]")
+{
+	using namespace presentationReplayTest;
+
+	const std::vector<std::string> lines = withTheFirstFrameRepeatedAtTheEnd(linesOf(kSoloExcerpt));
+	REQUIRE(lines.size() > linesOf(kSoloExcerpt).size());
+	std::vector<Record> records;
+	for (const std::string& line : lines)
+		records.push_back(*decode(line));
+	const std::vector<const SoloCameraBoom*> booms = boomsOf(records);
+	REQUIRE(booms.size() == 5u);
+	REQUIRE(booms[2]->owner == booms[3]->owner);
+	REQUIRE(bitsOf(booms[3]->fovBefore) != bitsOf(booms[2]->fovAfter));
+
+	const Report report = replayLines(lines);
+	INFO(report.summary());
+	CHECK(report.failureCount == 0u);
+	CHECK(report.frames == 3u);
+	CHECK(report.count("CS") == 2u);
+	CHECK(report.count("CB") == 5u);
 }
 
 TEST_CASE("PresentationReplay.TheRecordingsInTheReplayDirReplayAtZeroUlp", "[.][PresentationReplayFiles]")

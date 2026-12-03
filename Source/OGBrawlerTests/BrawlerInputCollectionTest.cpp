@@ -592,4 +592,33 @@ TEST_CASE("BrawlerInputCollection.ANearParallelRayIsRejectedAsAZeroAim", "[Input
 	CHECK(steepEnough.x > 0.99f);
 }
 
+TEST_CASE("BrawlerInputCollection.ACursorRayNotFoundGivesNoMouseAimAndTheCameraForwardAim", "[InputPackaging][InputCollection]")
+{
+	using brawlerInputCollection::BrawlerInputCollection;
+	using brawlerInputCollection::SampleReads;
+	using brawlerInputCollection::SimAimFrame;
+	using brawlerInputCollection::mouseAimFromCursorRay;
+	const glm::dvec3 rayOrigin(0.0, 10.0, 0.0);
+	const glm::dvec3 rayDirection = glm::normalize(glm::dvec3(3.0, -10.0, -4.0));
+	const glm::dvec3 planePoint(0.0, 0.0, 0.0);
+	const glm::vec3 camForward = glm::normalize(glm::vec3(0.f, -0.5f, -1.f));
+	const dInput::stickRouting::RoutingSettings settings = brawlerInputCollection::loadRoutingSettings();
+
+	const glm::vec3 found = mouseAimFromCursorRay<SimAimFrame>(true, rayOrigin, rayDirection, planePoint, std::nullopt);
+	CHECK(std::fabs(found.x - 0.6f) < 1e-5f);
+	CHECK(std::fabs(found.y) < 1e-5f);
+	CHECK(std::fabs(found.z + 0.8f) < 1e-5f);
+
+	const glm::vec3 notFound = mouseAimFromCursorRay<SimAimFrame>(false, rayOrigin, rayDirection, planePoint, std::nullopt);
+	CHECK(notFound == glm::vec3(0.f, 0.f, 0.f));
+
+	BrawlerInputCollection input;
+	input.setBound(true);
+	input.setCamForward(camForward);
+	input.setMouseAim(found);
+	CHECK(glm::length(SampleReads{ input.liveSample(), settings }.buildAimDirection() - found) < 1e-5f);
+	input.setMouseAim(notFound);
+	CHECK(glm::length(SampleReads{ input.liveSample(), settings }.buildAimDirection() - simFrame::kForward) < 1e-5f);
+}
+
 #endif

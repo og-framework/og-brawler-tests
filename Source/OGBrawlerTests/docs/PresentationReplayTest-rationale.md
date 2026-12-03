@@ -36,7 +36,12 @@ after is `integrate` of it; the state before is the owner's previous state; `del
 `CB`: the state, settings and target pitch are the owner's from the same frame, and the rotation, arm length and FOV
 are `brawlerCameraDirector::soloBoom` (`worldView`, `boomLength`, `fovAtPitch` and `horizontalFovDeg`) with the
 character's FOV update rule; the FOV before
-is the owner's previous FOV after.
+is the owner's previous FOV after, since the owner's last `CS`. A seed starts a fresh camera, whose FOV before is its own
+starting value, so the seed clears the owner's FOV (og-brawler-bevy task 79, 2026-12-03). The owner key is how the
+recorder names a character's camera, and two characters can share it: on gate 18's packaged client the first character
+drew as owner 0 at startup, and the character that joined later as owner 0 too, so without the reset the joiner's
+first `CB` was checked against the first character's FOV (`CB.fovBefore` 90° recorded, 65.8° carried). No camera
+output differed. The recorder is unchanged.
 
 **Shared camera.** The actor's `Tick`, through the functions it calls since og-brawler-bevy task 48:
 `brawlerCameraDirector::sharedLens` (`resolveIsoFraming` and the rendered FOV), the FOV update rule, the rotation-set
@@ -80,6 +85,7 @@ Tagged `[CharacterViz][PresentationReplay]`, so they run in `[@og]`:
 | `PresentationReplay.AHudSettingOneStepOffFailsTheReplay` | the scoreboard's scale one float step up fails a HUD call |
 | `PresentationReplay.ACameraCallAfterTheVisualizationFailsTheOrderCheck` | the frame's last camera record moved after its visualization, sequence renumbered, fails the order check and only it |
 | `PresentationReplay.AnUnreplayedHudSectionFailsTheReplay` | a section this replay does not draw fails |
+| `PresentationReplay.ACameraSeedStartsItsOwnersFovAfresh` | the Solo excerpt with its seed frame repeated as a third frame: the repeat's first `CB` has the fresh camera's FOV before (it differs from the owner's FOV after on the frame before, which the case requires) and replays with no failure. Seen failing in task 79: without the reset at `CS` it fails on `CB.fovBefore` |
 
 The excerpts are whole frames, with the header, cut from task 62's three gate recordings by a script of that task (the
 first frame with the solo seed, the first with two positions and a tracking shared camera, the first with an attack's
