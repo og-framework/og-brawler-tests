@@ -60,13 +60,20 @@ which is replayed (`vizDrawList::replay`) into a capturing renderer; the replaye
 A pass that drew nothing has no calls.
 
 **HUD.** Each section is redrawn by a transcription of the HUD's code for it (`drawScoreboard`, `drawControlsHud`,
-`drawLocalPlayerLimitNotice`, using og-brawler's real layout functions and the default input mapping), on a canvas of
-the recorded size; a text measurement is answered with the recorded measurement when the request (text, font, scale)
-is the recorded one. The calls it makes must equal the recorded calls. A HUD call outside a section fails; so does a
-section this replay does not draw (the join screen and the two input-history displays), by name: `does not draw it`.
+`drawLocalPlayerLimitNotice`, `drawJoinScreen`, using og-brawler's real layout functions and the default input
+mapping), on a canvas of the recorded size; a text measurement is answered with the recorded measurement when the
+request (text, font, scale) is the recorded one. The calls it makes must equal the recorded calls. The join screen is
+drawn from the view its section records (`JoinScreenView`: the rows, the focus, the field, the caret's text before it,
+the status line and the build label), not from a model, so the replay needs no join session. A HUD call outside a
+section fails; so does a section this replay does not draw (the two input-history displays), by name:
+`does not draw it`.
 
-The HUD transcriptions are of code that lives in og-brawler-unreal's `OGBrawlerUEHUD.cpp`, which no engine-free test
-reaches yet; if that code changes, the real recordings stop replaying until the transcription follows. The camera
+The HUD transcriptions are of `AOGBrawlerUEHUD`'s draw functions as they were before og-brawler-bevy task 37a
+(og-brawler-unreal at pin point 17, `8094d42`). Since 37a those four parts are og-brawler's `hudDrawList` builders
+(`Presentation/HudDrawList.h`), which Unreal's HUD replays onto its canvas, so a real recording checks the builders
+and Unreal's canvas and measure glue against the pre-move code; `HudDrawListTest.cpp` checks the builders alone. The
+transcriptions deliberately do not call the builders, so the replay is not the code it checks. If the HUD's output is
+meant to change, the real recordings stop replaying until the transcription follows. The camera
 replays call the same og-brawler functions Unreal calls, so only the glue left in the actor and the character (the
 FOV update rule, the rotation-set test and the recorded quaternion) is still transcribed here.
 
@@ -79,6 +86,8 @@ Tagged `[CharacterViz][PresentationReplay]`, so they run in `[@og]`:
 | `PresentationReplay.TheSoloExcerptReplaysAtZeroUlp` | the Solo excerpt: the seed frame and the next (`CS`, `CI`, `CB`, the HUD's scoreboard and controls) |
 | `PresentationReplay.TheSharedExcerptReplaysAtZeroUlp` | the Shared excerpt: two frames with two local brawlers and a tracking shared camera |
 | `PresentationReplay.TheAttackExcerptReplaysAtZeroUlp` | the attack excerpt: two frames of an attack's visualization |
+| `PresentationReplay.TheFrontEndExcerptReplaysAtZeroUlp` | the front-end excerpt: one join-screen draw with the field focused, its caret and at least one recent; two measures (the caret and the Join label) |
+| `PresentationReplay.AJoinScreenCaretOneByteLeftFailsTheReplay` | the recorded text before the caret one byte shorter fails a HUD call (the caret's measure) |
 | `PresentationReplay.EveryExcerptLineRoundTripsThroughTheFormat` | every excerpt line re-encodes to itself; a line missing its last field does not decode |
 | `PresentationReplay.ASoloSettingOneStepOffFailsTheReplay` | the solo boom length one float step up fails `CB.armLength` |
 | `PresentationReplay.ASharedSettingOneStepOffFailsTheReplay` | the shared camera's follow speed one float step up fails `SC.locationAfter` |
@@ -89,7 +98,9 @@ Tagged `[CharacterViz][PresentationReplay]`, so they run in `[@og]`:
 
 The excerpts are whole frames, with the header, cut from task 62's three gate recordings by a script of that task (the
 first frame with the solo seed, the first with two positions and a tracking shared camera, the first with an attack's
-mesh, each with the frame after it); they are embedded so `[@og]` needs no file.
+mesh, each with the frame after it); they are embedded so `[@og]` needs no file. The front-end excerpt is the first
+HUD draw of an off-screen front-end recording made in og-brawler-bevy task 37a's rework (`-RenderOffScreen`, no
+address): the header, the first frame and that frame's first join-screen section with its calls.
 
 `PresentationReplay.TheRecordingsInTheReplayDirReplayAtZeroUlp` is hidden (`[.][PresentationReplayFiles]`): it replays
 every `.ogrec` file in the folder named by `OG_PRESENTATION_REPLAY_DIR`, and reports each file's frames, record counts,

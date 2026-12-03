@@ -588,6 +588,64 @@ void drawLocalPlayerLimitNotice(HudCanvas& canvas, const HudBegin& begin, const 
 		scale);
 }
 
+void drawJoinScreen(HudCanvas& canvas, const HudBegin& begin, const HudSection& section)
+{
+	using namespace brawlerJoinScreen;
+
+	const JoinScreenView& view = section.joinScreen;
+	const auto inkColor = [](const JoinScreenInk& ink) { return LinearColor{ ink.r, ink.g, ink.b, 1.f }; };
+	const JoinScreenLayout layout = placedJoinScreenLayout(view.rows.size(), section.scale,
+		static_cast<float>(begin.canvasX), static_cast<float>(begin.canvasY));
+	const auto drawLine = [&](const JoinScreenRect& rect, const std::string& text, const LinearColor& color, float textScale)
+	{ canvas.text(text, color, rect.x + layout.textInsetX, rect.y + layout.textOffsetY, textScale); };
+
+	canvas.rect(LinearColor{ kJoinScreenBackdropInk.r, kJoinScreenBackdropInk.g, kJoinScreenBackdropInk.b,
+					kJoinScreenBackdropAlpha },
+		layout.panel.x, layout.panel.y, layout.panel.width, layout.panel.height);
+
+	drawLine(layout.title, std::string(kJoinScreenTitle), inkColor(kJoinScreenTextInk), layout.titleTextScale);
+	drawLine(layout.buildLabel, buildLabelLine(view.buildLabel), inkColor(kJoinScreenDimTextInk), layout.scale);
+
+	for (std::size_t row = 0u; row < layout.listRowCount && row < view.rows.size(); ++row)
+	{
+		const JoinScreenRow& entry = view.rows[row];
+		const JoinScreenRect& rect = layout.listRows[row];
+		const bool focused = view.focusArea == JoinFocusArea::List && view.focusListIndex == row;
+		if (focused)
+			canvas.rect(inkColor(kJoinScreenFocusInk), rect.x, rect.y, layout.textInsetX * 0.5f, rect.height);
+		const std::string label = entry.isThisPc ? entry.label + "   " + entry.address : entry.label;
+		drawLine(rect, label, inkColor(focused ? kJoinScreenFocusInk : kJoinScreenTextInk), layout.scale);
+	}
+
+	const bool fieldFocused = view.focusArea == JoinFocusArea::Field;
+	canvas.rect(inkColor(kJoinScreenFieldInk), layout.field.x, layout.field.y, layout.field.width, layout.field.height);
+	drawLine(layout.field, view.fieldText, inkColor(kJoinScreenTextInk), layout.scale);
+
+	if (fieldFocused && view.acceptsInput)
+	{
+		const float caretOffset = canvas.measure(view.textBeforeCursor, layout.scale).first;
+		const float caretWidth = layout.scale * 2.f;
+		canvas.rect(inkColor(kJoinScreenFocusInk), layout.field.x + layout.textInsetX + caretOffset,
+			layout.field.y + layout.textOffsetY, (caretWidth < 1.f) ? 1.f : caretWidth,
+			layout.field.height - 2.f * layout.textOffsetY);
+	}
+
+	const bool buttonFocused = view.focusArea == JoinFocusArea::JoinButton;
+	canvas.rect(inkColor(buttonFocused ? kJoinScreenFocusInk : kJoinScreenFieldInk), layout.joinButton.x, layout.joinButton.y,
+		layout.joinButton.width, layout.joinButton.height);
+	const std::string buttonText(kJoinButtonLabel);
+	const float buttonTextWidth = canvas.measure(buttonText, layout.scale).first;
+	canvas.text(buttonText, inkColor(buttonFocused ? kJoinScreenBackdropInk : kJoinScreenTextInk),
+		layout.joinButton.x + (layout.joinButton.width - buttonTextWidth) * 0.5f, layout.joinButton.y + layout.textOffsetY,
+		layout.scale);
+
+	const LinearColor statusColor = inkColor(joinStatusInk(view.statusTone));
+	drawLine(layout.statusHeadline, view.statusHeadline, statusColor, layout.scale);
+	drawLine(layout.statusDetail, view.statusDetail, statusColor, layout.scale);
+
+	drawLine(layout.hint, localCoopHintText(), inkColor(kJoinScreenDimTextInk), layout.scale);
+}
+
 class Replay
 {
 public:
@@ -932,6 +990,9 @@ private:
 		case HudSectionKind::LocalPlayerLimitNotice:
 			drawLocalPlayerLimitNotice(canvas, begin, section);
 			break;
+		case HudSectionKind::JoinScreen:
+			drawJoinScreen(canvas, begin, section);
+			break;
 		default:
 			replayable = false;
 			fail("HS: HUD section " + std::to_string(static_cast<int>(section.section)) + " is recorded but this replay does not draw it");
@@ -1265,6 +1326,46 @@ constexpr std::string_view kSharedExcerpt[] = {
 	"HT 813 56 255 39 3f0ccccd 3f0ccccd 3f0ccccd 3f800000 41900000 42400000 44656661756c74526567756c6172466f6e74 3f800000 0",
 	"HT 813 57 255 30 3f0ccccd 3f0ccccd 3f0ccccd 3f800000 41900000 42800000 44656661756c74526567756c6172466f6e74 3f800000 0",
 	"HT 813 58 255 48202f2056696577 3f666666 3f666666 3f666666 3f800000 41900000 42a00000 44656661756c74526567756c6172466f6e74 3f800000 0",
+};
+
+constexpr std::string_view kFrontEndExcerpt[] = {
+	"H 1 0 5468697264506572736f6e4d6170",
+	"F 0 00000000 3fa1111111111111",
+	"HB 0 0 255 0 1 1280 720 44656661756c74526567756c6172466f6e74",
+	"HS 0 1 255 4 3f800000 00000000 0 1 0 0 0 0 ~ 646576 6 54686973205043 3132372e302e302e313a37373737 1 3132372e302e302e313a37383737 3132372"
+		"e302e302e313a37383737 0 3132372e302e302e313a37383935 3132372e302e302e313a37383935 0 3132372e302e302e313a37383635 3132372e302e302e313a373"
+		"83635 0 3132372e302e302e313a37383637 3132372e302e302e313a37383637 0 3132372e302e302e313a37383636 3132372e302e302e313a37383636 0 1 0 3132"
+		"372e302e302e313a37383737 3132372e302e302e313a37383737 1 0 5479706520616e20616464726573732c206f72207069636b206f6e652061626f76652c20746865"
+		"6e207072657373204a6f696e2e ~",
+	"HR 0 2 255 00000000 00000000 00000000 3f4ccccd 43b40000 43430000 440c0000 43a50000",
+	"HT 0 3 255 4f47427261776c6572202d206a6f696e206120736572766572 3f800000 3f800000 3f800000 3f800000 43bf0000 43560000 44656661756c74526567"
+		"756c6172466f6e74 3fb33333 0",
+	"HT 0 4 255 4275696c643a20646576 3f1eb852 3f1eb852 3f28f5c3 3f800000 43bf0000 43700000 44656661756c74526567756c6172466f6e74 3f800000 0",
+	"HT 0 5 255 546869732050432020203132372e302e302e313a37373737 3f800000 3f800000 3f800000 3f800000 43bf0000 43850000 44656661756c7452656775"
+		"6c6172466f6e74 3f800000 0",
+	"HT 0 6 255 3132372e302e302e313a37383737 3f800000 3f800000 3f800000 3f800000 43bf0000 438f0000 44656661756c74526567756c6172466f6e74 3f800"
+		"000 0",
+	"HT 0 7 255 3132372e302e302e313a37383935 3f800000 3f800000 3f800000 3f800000 43bf0000 43990000 44656661756c74526567756c6172466f6e74 3f800"
+		"000 0",
+	"HT 0 8 255 3132372e302e302e313a37383635 3f800000 3f800000 3f800000 3f800000 43bf0000 43a30000 44656661756c74526567756c6172466f6e74 3f800"
+		"000 0",
+	"HT 0 9 255 3132372e302e302e313a37383637 3f800000 3f800000 3f800000 3f800000 43bf0000 43ad0000 44656661756c74526567756c6172466f6e74 3f800"
+		"000 0",
+	"HT 0 10 255 3132372e302e302e313a37383636 3f800000 3f800000 3f800000 3f800000 43bf0000 43b70000 44656661756c74526567756c6172466f6e74 3f80"
+		"0000 0",
+	"HR 0 11 255 3df5c28f 3df5c28f 3e19999a 3f800000 43bc0000 43c38000 44040000 41c00000",
+	"HT 0 12 255 3132372e302e302e313a37383737 3f800000 3f800000 3f800000 3f800000 43bf0000 43c50000 44656661756c74526567756c6172466f6e74 3f80"
+		"0000 0",
+	"HM 0 13 255 3132372e302e302e313a37383737 44656661756c74526567756c6172466f6e74 3f800000 42a40000 41700000",
+	"HR 0 14 255 3f7ae148 3f47ae14 3e800000 3f800000 43e80000 43c50000 40000000 41900000",
+	"HR 0 15 255 3df5c28f 3df5c28f 3e19999a 3f800000 43bc0000 43d38000 42c00000 41c00000",
+	"HM 0 16 255 4a6f696e 44656661756c74526567756c6172466f6e74 3f800000 41c00000 41700000",
+	"HT 0 17 255 4a6f696e 3f800000 3f800000 3f800000 3f800000 43ce0000 43d50000 44656661756c74526567756c6172466f6e74 3f800000 0",
+	"HT 0 18 255 5479706520616e20616464726573732c206f72207069636b206f6e652061626f76652c207468656e207072657373204a6f696e2e 3f1eb852 3f1eb852 3"
+		"f28f5c3 3f800000 43bf0000 43e50000 44656661756c74526567756c6172466f6e74 3f800000 0",
+	"HT 0 19 255 ~ 3f1eb852 3f1eb852 3f28f5c3 3f800000 43bf0000 43ee0000 44656661756c74526567756c6172466f6e74 3f800000 0",
+	"HT 0 20 255 4166746572206a6f696e696e673a2054616220616464732061206c6f63616c20706c617965722c20456e642072656d6f766573206f6e65 3f1eb852 3f1e"
+		"b852 3f28f5c3 3f800000 43bf0000 43f70000 44656661756c74526567756c6172466f6e74 3f800000 0",
 };
 
 constexpr std::string_view kAttackExcerpt[] = {
@@ -1661,11 +1762,60 @@ TEST_CASE("PresentationReplay.TheAttackExcerptReplaysAtZeroUlp", "[CharacterViz]
 		}) >= 1u);
 }
 
+TEST_CASE("PresentationReplay.TheFrontEndExcerptReplaysAtZeroUlp", "[CharacterViz][PresentationReplay]")
+{
+	using namespace presentationReplayTest;
+
+	const std::vector<std::string> lines = linesOf(kFrontEndExcerpt);
+	const std::vector<Record> records = [&]
+	{
+		std::vector<Record> decoded;
+		for (const std::string& line : lines)
+			decoded.push_back(*decode(line));
+		return decoded;
+	}();
+	const auto joinScreen = std::find_if(records.begin(), records.end(), [](const Record& record)
+		{
+			const HudSection* section = std::get_if<HudSection>(&record);
+			return section != nullptr && section->section == HudSectionKind::JoinScreen;
+		});
+	REQUIRE(joinScreen != records.end());
+	const JoinScreenView& view = std::get<HudSection>(*joinScreen).joinScreen;
+	CHECK(view.focusArea == brawlerJoinScreen::JoinFocusArea::Field);
+	CHECK(view.acceptsInput);
+	CHECK(std::count_if(view.rows.begin(), view.rows.end(), [](const JoinScreenRow& row) { return !row.isThisPc; }) >= 1);
+
+	const Report report = replayLines(lines);
+	INFO(report.summary());
+	CHECK(report.failureCount == 0u);
+	CHECK(report.frames == 1u);
+	CHECK(report.count("HS") == 1u);
+	CHECK(report.count("HM") == 2u);
+}
+
+TEST_CASE("PresentationReplay.AJoinScreenCaretOneByteLeftFailsTheReplay", "[CharacterViz][PresentationReplay]")
+{
+	using namespace presentationReplayTest;
+
+	const std::vector<std::string> lines = edited(linesOf(kFrontEndExcerpt),
+		[](Record& record)
+		{
+			HudSection* section = std::get_if<HudSection>(&record);
+			if (section != nullptr && section->section == HudSectionKind::JoinScreen && !section->joinScreen.textBeforeCursor.empty())
+				section->joinScreen.textBeforeCursor.pop_back();
+		});
+	REQUIRE(lines != linesOf(kFrontEndExcerpt));
+	const Report report = replayLines(lines);
+	INFO(report.summary());
+	CHECK(report.mentions("HS."));
+}
+
 TEST_CASE("PresentationReplay.EveryExcerptLineRoundTripsThroughTheFormat", "[CharacterViz][PresentationReplay]")
 {
 	using namespace presentationReplayTest;
 
-	for (const std::vector<std::string>& lines : { linesOf(kSoloExcerpt), linesOf(kSharedExcerpt), linesOf(kAttackExcerpt) })
+	for (const std::vector<std::string>& lines : { linesOf(kSoloExcerpt), linesOf(kSharedExcerpt), linesOf(kAttackExcerpt),
+			 linesOf(kFrontEndExcerpt) })
 	{
 		for (const std::string& line : lines)
 		{
